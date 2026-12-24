@@ -6,6 +6,7 @@ mod error;
 mod session;
 mod skill;
 mod tool;
+mod tool_title;
 
 pub use agent::{
     Agent, AgentBuilder, AgentEvent, AgentStream, AllowAllPermissionManager, Mode, PendingSteer,
@@ -20,3 +21,4 @@ pub use session::{
 };
 pub use skill::{Skill, format_inline_skills};
 pub use tool::{AgentTool, default_tools};
+pub use tool_title::split_title;

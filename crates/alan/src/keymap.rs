@@ -25,6 +25,11 @@ impl KeyMapper<AlanAction> for AlanKeyMapper {
                 {
                     AlanAction::ToggleProfiles
                 }
+                (KeyCode::Char('o'), m)
+                    if m.contains(KeyModifiers::CONTROL) && !context.overlay_active =>
+                {
+                    AlanAction::ToggleToolDetails
+                }
                 (KeyCode::BackTab, _) => AlanAction::ToggleMode,
                 (KeyCode::Tab, m) if m.contains(KeyModifiers::SHIFT) => AlanAction::ToggleMode,
                 (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => AlanAction::Quit,
@@ -74,6 +79,16 @@ mod tests {
             map(event, false),
             Some(AlanAction::ToggleProfiles)
         ));
+    }
+
+    #[test]
+    fn ctrl_o_toggles_tool_details_outside_overlays() {
+        let event = Event::Key(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            map(event.clone(), false),
+            Some(AlanAction::ToggleToolDetails)
+        ));
+        assert!(matches!(map(event, true), Some(AlanAction::Raw(_))));
     }
 
     #[test]

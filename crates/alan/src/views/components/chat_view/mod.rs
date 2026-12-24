@@ -425,6 +425,14 @@ impl Component<AlanAction> for ChatView {
             return ActionStatus::Handled;
         }
 
+        if matches!(action, AlanAction::ToggleToolDetails) {
+            if let Some(chat) = self.chat {
+                cx.update(chat, |chat| chat.toggle_details());
+            }
+            cx.notify();
+            return ActionStatus::Handled;
+        }
+
         if self.controller.loading().is_some() {
             return ActionStatus::Handled;
         }
@@ -498,11 +506,20 @@ impl Component<AlanAction> for ChatView {
             0
         };
 
-        let permission_height = if self.pending_permission.is_some() {
-            permissions::PERMISSION_HEIGHT
-        } else {
-            0
-        };
+        // What the band may use: everything but the other bands and one row of
+        // chat.
+        let permission_room = area.height.saturating_sub(
+            1 + steer_height
+                + attachment_height
+                + STATUS_HEIGHT
+                + STATUS_EDITOR_GAP
+                + editor_rows
+                + EDITOR_BOTTOM_PAD,
+        );
+        let permission_height = self.pending_permission.as_ref().map_or(0, |request| {
+            let band = permissions::band_lines(request, area.width, permission_room);
+            u16::try_from(band.len()).unwrap_or(u16::MAX)
+        });
 
         let [
             chat_area,

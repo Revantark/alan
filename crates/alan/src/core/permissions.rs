@@ -440,6 +440,8 @@ impl ToolPolicy {
 pub struct PermissionRequest {
     pub id: u64,
     pub name: String,
+    /// The model's own description of the call; the arguments are what runs.
+    pub title: Option<String>,
     pub arguments: String,
 }
 
@@ -487,7 +489,7 @@ impl AlanPermissionManager {
 
 #[async_trait]
 impl ToolPermissionManager for AlanPermissionManager {
-    async fn authorize(&self, call: &ToolCall) -> Permission {
+    async fn authorize(&self, call: &ToolCall, title: Option<&str>) -> Permission {
         if parse_kind(call) == ToolKind::Read {
             return Permission::Allowed;
         }
@@ -502,6 +504,7 @@ impl ToolPermissionManager for AlanPermissionManager {
         let request = PermissionRequest {
             id: next_id(),
             name: call.name.clone(),
+            title: title.map(str::to_owned),
             arguments: call.arguments.clone(),
         };
 
@@ -673,7 +676,7 @@ mod tests {
         let policy = session_policy("respond");
         let manager = AlanPermissionManager::init(policy);
         let handler = manager.handler();
-        let handle = tokio::spawn(async move { manager.authorize(&call("bash")).await });
+        let handle = tokio::spawn(async move { manager.authorize(&call("bash"), None).await });
         let request = handler.subscribe().next().await.expect("request");
         handler.respond(request.id, Answer::Allowed).await;
         assert_eq!(handle.await.expect("task"), Permission::Allowed);
@@ -686,7 +689,7 @@ mod tests {
         let policy = session_policy("no-subscriber");
         let manager = AlanPermissionManager::init(policy);
         assert_eq!(
-            manager.authorize(&shell("bun dev")).await,
+            manager.authorize(&shell("bun dev"), None).await,
             Permission::Denied
         );
     }
@@ -698,7 +701,7 @@ mod tests {
         let handler1 = manager1.handler();
 
         // Strict mode asks; the user approves for the session.
-        let handle = tokio::spawn(async move { manager1.authorize(&shell("bun dev")).await });
+        let handle = tokio::spawn(async move { manager1.authorize(&shell("bun dev"), None).await });
         let request = handler1.subscribe().next().await.expect("request");
         handler1.respond(request.id, Answer::AllowedSession).await;
         assert_eq!(handle.await.expect("task"), Permission::Allowed);
@@ -706,7 +709,7 @@ mod tests {
         // Second manager shares the same policy state; same call should be allowed.
         let manager2 = AlanPermissionManager::init(policy);
         let handler2 = manager2.handler();
-        let handle = tokio::spawn(async move { manager2.authorize(&shell("bun dev")).await });
+        let handle = tokio::spawn(async move { manager2.authorize(&shell("bun dev"), None).await });
         // No request should appear — the exact grant was recorded.
         let mut rx = handler2.subscribe();
         tokio::select! {
@@ -768,12 +771,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_carries_the_title_and_the_real_arguments() {
+        let manager = AlanPermissionManager::init(session_policy("title"));
+        let handler = manager.handler();
+        let mut requests = handler.subscribe();
+        let handle = tokio::spawn(async move {
+            manager
+                .authorize(&shell("docker run pg"), Some("starting postgres"))
+                .await
+        });
+
+        let request = requests.next().await.expect("request");
+        assert_eq!(request.title.as_deref(), Some("starting postgres"));
+        assert!(request.arguments.contains("docker run pg"));
+        handler.respond(request.id, Answer::Denied).await;
+        assert_eq!(handle.await.expect("task"), Permission::Denied);
+    }
+
+    /// Web tools are granted by their whole argument object, so a title left
+    /// in it would make "Allow always" ask again on every new wording.
+    #[test]
+    fn a_new_title_does_not_change_what_was_granted() {
+        let search = |arguments: serde_json::Value| ToolCall {
+            id: "call-1".into(),
+            name: "web_search".into(),
+            arguments: arguments.to_string(),
+            signature: None,
+        };
+        let saved = Grant::all_of(&search(serde_json::json!({"query": "rust"})));
+
+        for title in ["searching the web", "looking up rust"] {
+            let titled = search(serde_json::json!({"query": "rust", "call_title": title}));
+            let (_, call) = agent::split_title(&titled);
+            assert_eq!(Grant::all_of(&call), saved);
+        }
+    }
+
+    #[tokio::test]
     async fn denied_without_ui() {
         let policy = session_policy("denied");
         let manager = AlanPermissionManager::init(policy);
         // Never subscribe: the actor finds no listeners and drops the
         // responder, so authorize denies instead of hanging.
-        assert_eq!(manager.authorize(&call("bash")).await, Permission::Denied);
+        assert_eq!(
+            manager.authorize(&call("bash"), None).await,
+            Permission::Denied
+        );
     }
 
     #[tokio::test]
@@ -781,7 +824,7 @@ mod tests {
         let policy = session_policy("stale");
         let manager = AlanPermissionManager::init(policy);
         let handler = manager.handler();
-        let handle = tokio::spawn(async move { manager.authorize(&call("bash")).await });
+        let handle = tokio::spawn(async move { manager.authorize(&call("bash"), None).await });
         let request = handler.subscribe().next().await.expect("request");
         handler.respond(request.id + 999, Answer::Denied).await;
         handler.respond(request.id, Answer::Allowed).await;
@@ -794,7 +837,7 @@ mod tests {
         policy.set_policy(Policy::Free);
         let manager = AlanPermissionManager::init(policy);
         assert_eq!(
-            manager.authorize(&shell("bun dev --host")).await,
+            manager.authorize(&shell("bun dev --host"), None).await,
             Permission::Allowed
         );
     }
@@ -1141,7 +1184,8 @@ mod tests {
         let manager = Arc::new(AlanPermissionManager::init(policy));
         let handler = manager.handler();
         let spawned = Arc::clone(&manager);
-        let handle = tokio::spawn(async move { spawned.authorize(&shell("rm -rf /tmp/x")).await });
+        let handle =
+            tokio::spawn(async move { spawned.authorize(&shell("rm -rf /tmp/x"), None).await });
         let request = handler.subscribe().next().await.expect("request");
         handler.respond(request.id, Answer::DeniedSession).await;
         assert_eq!(handle.await.expect("task"), Permission::Denied);
@@ -1149,7 +1193,7 @@ mod tests {
         // The same call again: refused without a request reaching the UI.
         let mut requests = handler.subscribe();
         assert_eq!(
-            manager.authorize(&shell("rm -rf /tmp/x")).await,
+            manager.authorize(&shell("rm -rf /tmp/x"), None).await,
             Permission::Denied
         );
         assert!(
@@ -1207,7 +1251,7 @@ mod tests {
         let policy = session_policy("stop");
         let manager = AlanPermissionManager::init(policy);
         let handler = manager.handler();
-        let handle = tokio::spawn(async move { manager.authorize(&shell("bun dev")).await });
+        let handle = tokio::spawn(async move { manager.authorize(&shell("bun dev"), None).await });
         let request = handler.subscribe().next().await.expect("request");
         handler.respond(request.id, Answer::Stop).await;
         assert_eq!(handle.await.expect("task"), Permission::Denied);

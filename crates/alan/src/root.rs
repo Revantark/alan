@@ -38,6 +38,8 @@ use crate::views::{ChatView, Header, LoginRequested};
 pub enum AlanAction {
     ToggleMode,
     ToggleProfiles,
+    /// List the tool calls under each run, or go back to one line per run.
+    ToggleToolDetails,
     Paste(String),
     Submit(PromptSubmission),
     Quit,

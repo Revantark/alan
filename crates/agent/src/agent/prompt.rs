@@ -4,6 +4,7 @@ use crate::AgentMessage;
 use crate::Skill;
 use crate::agent::persistence;
 use crate::context::AgentContext;
+use crate::tool_title::request_title;
 use crate::{AgentError, AgentStream};
 use futures_util::StreamExt;
 use llm::{
@@ -238,7 +239,11 @@ pub(super) async fn stream_round(
     context: &mut AgentContext,
     cx: &mut PromptCx<'_>,
 ) -> Result<(LlmResponse, Option<Usage>), AgentError> {
-    let tools: Vec<_> = context.tools.iter().map(|tool| tool.spec()).collect();
+    let tools: Vec<_> = context
+        .tools
+        .iter()
+        .map(|tool| request_title(tool.spec()))
+        .collect();
 
     let messages = build_messages(context);
     let mut extensions = llm::Extensions::default();

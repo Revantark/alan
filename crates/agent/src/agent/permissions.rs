@@ -9,14 +9,16 @@ pub enum Permission {
 
 #[async_trait]
 pub trait ToolPermissionManager: Send + Sync {
-    async fn authorize(&self, call: &ToolCall) -> Permission;
+    /// `title` is the model's own description of the call. It is for display
+    /// only: decide on `call`, which is what runs.
+    async fn authorize(&self, call: &ToolCall, title: Option<&str>) -> Permission;
 }
 
 pub struct AllowAllPermissionManager;
 
 #[async_trait]
 impl ToolPermissionManager for AllowAllPermissionManager {
-    async fn authorize(&self, _call: &ToolCall) -> Permission {
+    async fn authorize(&self, _call: &ToolCall, _title: Option<&str>) -> Permission {
         Permission::Allowed
     }
 }

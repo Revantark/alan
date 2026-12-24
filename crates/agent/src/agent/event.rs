@@ -66,6 +66,8 @@ pub enum AgentEvent {
     ToolCallStarted {
         id: String,
         name: String,
+        /// The model's one-line description of this call, if it wrote one.
+        title: Option<String>,
         arguments: String,
     },
     ToolCallFinished {

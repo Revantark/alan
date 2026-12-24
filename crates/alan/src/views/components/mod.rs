@@ -6,6 +6,8 @@ mod header;
 mod popup_v2;
 mod search_list;
 mod status;
+mod text;
+mod tool_run;
 mod transcript;
 
 pub use chat_view::{ChatView, LoginRequested};

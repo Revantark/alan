@@ -1,5 +1,6 @@
-use super::transcript::{TranscriptLayout, scrollbar_position};
-use crate::core::ChatController;
+use super::tool_run::spinner_frame;
+use super::transcript::{Anchor, LayoutInputs, TranscriptLayout, scrollbar_position};
+use crate::core::{ChatController, Entry};
 use crate::root::AlanAction;
 use crate::views::theme;
 use alan_tui::component::{ActionStatus, Component, RenderContext};
@@ -33,6 +34,9 @@ pub struct ChatHistory {
     /// for scrolling
     momentum: Option<Subscription>,
     momentum_idle: u16,
+    /// Spinners turn with the time since here. The chat view already repaints
+    /// at a fixed rate while the agent works, so they need no timer.
+    started: Instant,
 }
 
 struct View {
@@ -56,6 +60,10 @@ struct View {
     /// Last click timestamp, position and consecutive click count for
     /// double/triple-click detection.
     last_click: Option<(Instant, u16, u16, u8)>,
+    /// Whether tool calls are listed under their run.
+    details_open: bool,
+    /// The place to scroll back to once the toggled transcript is laid out.
+    anchor: Option<Anchor>,
 }
 
 impl Default for View {
@@ -70,6 +78,8 @@ impl Default for View {
             selection: None,
             pending_wheel: 0,
             last_click: None,
+            details_open: false,
+            anchor: None,
         }
     }
 }
@@ -80,7 +90,13 @@ impl ChatHistory {
             view: RefCell::new(View::default()),
             momentum: None,
             momentum_idle: 0,
+            started: Instant::now(),
         }
+    }
+
+    /// List the tool calls under each run, or go back to one line per run.
+    pub fn toggle_details(&mut self) {
+        self.view.borrow_mut().toggle_details();
     }
 
     /// Whether wheel notches are queued and need a flush this tick.
@@ -154,6 +170,34 @@ impl ChatHistory {
 }
 
 impl View {
+    /// Toggling moves every line below a run, so whoever is reading older text
+    /// keeps their place and a selection, which is a range of lines, is dropped.
+    fn toggle_details(&mut self) {
+        self.anchor = if self.follow_output {
+            None
+        } else {
+            self.layout.anchor_at(self.scroll_offset)
+        };
+        self.details_open = !self.details_open;
+        self.selection = None;
+    }
+
+    fn sync_layout(&mut self, entries: &[Entry], revision: u64, width: u16, live: bool) {
+        self.layout.sync(
+            entries,
+            LayoutInputs {
+                revision,
+                width,
+                live,
+                open: self.details_open,
+            },
+        );
+        if let Some(anchor) = self.anchor.take() {
+            self.scroll_offset = self.layout.line_of(anchor);
+            self.scroll_target = self.scroll_offset;
+        }
+    }
+
     fn scroll_by(&mut self, delta: isize) -> bool {
         let current = if self.follow_output {
             self.max_scroll
@@ -383,15 +427,23 @@ impl Component<AlanAction> for ChatHistory {
 
         let [content_area, scrollbar_area] =
             Layout::horizontal([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        view.layout
-            .sync(entries, revision, content_area.width.max(1));
+        view.sync_layout(
+            entries,
+            revision,
+            content_area.width.max(1),
+            controller.is_busy(),
+        );
 
         let content_height = view.layout.height();
         let viewport_height = usize::from(content_area.height.max(1));
         let scroll = view.sync_scroll(content_height, viewport_height);
 
         let highlighted_lines = selection::apply_selection_to_lines(
-            view.layout.viewport(scroll, viewport_height),
+            view.layout.viewport(
+                scroll,
+                viewport_height,
+                spinner_frame(self.started.elapsed()),
+            ),
             scroll,
             view.selection.as_ref(),
             theme::SELECTION_BG,
@@ -434,4 +486,93 @@ fn momentum_ticks() -> impl Stream<Item = ()> + Send + 'static {
         }
         Some(((), false))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::chat::ToolStatus;
+
+    const ROWS: usize = 6;
+
+    fn entries() -> Vec<Entry> {
+        let tool = |title: &str| Entry::ToolCall {
+            id: title.into(),
+            name: "bash".into(),
+            title: Some(title.into()),
+            arguments: r#"{"command":"ls"}"#.into(),
+            output: "a.txt".into(),
+            status: ToolStatus::Completed,
+        };
+        let mut entries = vec![Entry::Prompt("go".into())];
+        for n in 0..6 {
+            entries.push(tool(&format!("first {n}")));
+            entries.push(tool(&format!("second {n}")));
+            entries.push(Entry::Response(format!("answer {n}")));
+        }
+        entries
+    }
+
+    fn drawn(view: &mut View, entries: &[Entry]) -> Vec<String> {
+        view.sync_layout(entries, 1, 80, false);
+        let height = view.layout.height();
+        let scroll = view.sync_scroll(height, ROWS);
+        view.layout
+            .viewport(scroll, ROWS, "⠋")
+            .iter()
+            .map(|line| line.to_string().trim().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn opening_and_closing_details_adds_and_removes_the_calls() {
+        let entries = entries();
+        let mut view = View::default();
+        let closed = drawn(&mut view, &entries);
+        let closed_height = view.layout.height();
+
+        view.toggle_details();
+        drawn(&mut view, &entries);
+        assert!(view.layout.height() > closed_height);
+
+        view.toggle_details();
+        assert_eq!(drawn(&mut view, &entries), closed);
+    }
+
+    #[test]
+    fn toggling_while_reading_older_text_keeps_it_in_place() {
+        let entries = entries();
+        let mut view = View::default();
+        drawn(&mut view, &entries);
+        while drawn(&mut view, &entries)[0] != "answer 2" {
+            assert!(view.scroll_by(-1), "answer 2 is never at the top");
+        }
+
+        view.toggle_details();
+        assert_eq!(drawn(&mut view, &entries)[0], "answer 2");
+        view.toggle_details();
+        assert_eq!(drawn(&mut view, &entries)[0], "answer 2");
+    }
+
+    #[test]
+    fn toggling_at_the_bottom_stays_at_the_bottom() {
+        let entries = entries();
+        let mut view = View::default();
+        drawn(&mut view, &entries);
+
+        view.toggle_details();
+        assert!(drawn(&mut view, &entries).contains(&"answer 5".to_owned()));
+        assert!(view.follow_output);
+    }
+
+    /// A selection is a range of lines, which toggling moves.
+    #[test]
+    fn toggling_drops_the_selection() {
+        let mut view = View {
+            selection: Some(Selection::new_line(TextPosition::new(1, 0))),
+            ..View::default()
+        };
+        view.toggle_details();
+        assert!(view.selection.is_none());
+    }
 }

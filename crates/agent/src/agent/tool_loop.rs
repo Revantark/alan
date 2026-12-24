@@ -8,6 +8,7 @@ use crate::agent::persistence;
 use crate::agent::prompt;
 use crate::context::AgentContext;
 use crate::display::{TOOL_OUTPUT_TAIL_LINES, tail_lines};
+use crate::tool_title::split_title;
 use llm::LlmResponse;
 use providers::Model;
 use tools::ToolOutput;
@@ -107,6 +108,7 @@ async fn handle_tool_calls(
             return Err(AgentError::Aborted);
         }
 
+        let (title, call) = split_title(call);
         let call_id = call.id.clone();
 
         emit_event(
@@ -114,6 +116,7 @@ async fn handle_tool_calls(
             AgentEvent::ToolCallStarted {
                 id: call_id.clone(),
                 name: call.name.clone(),
+                title: title.clone(),
                 arguments: call.arguments.clone(),
             },
             cx.cancellation,
@@ -126,7 +129,7 @@ async fn handle_tool_calls(
             .copied()
             .ok_or_else(|| AgentError::ToolNotFound(call.name.clone()))?;
 
-        let decision = agent.pm.authorize(call).await;
+        let decision = agent.pm.authorize(&call, title.as_deref()).await;
 
         if decision == Permission::Denied {
             let denial = format!("permission denied for tool \"{}\" by user", call.name);
@@ -171,7 +174,7 @@ async fn handle_tool_calls(
                     append_cancelled_results(agent, context, &calls[index..]).await?;
                     return Err(AgentError::Aborted);
                 }
-                result = executor.execute(call) => result,
+                result = executor.execute(&call) => result,
             }
         };
 

@@ -763,12 +763,14 @@ struct ToolCallingApi {
 #[derive(Default)]
 struct RecordingPermissionManager {
     seen: std::sync::Mutex<Vec<(String, String)>>,
+    titles: std::sync::Mutex<Vec<Option<String>>>,
     allow: bool,
 }
 
 #[async_trait]
 impl ToolPermissionManager for RecordingPermissionManager {
-    async fn authorize(&self, call: &llm::ToolCall) -> Permission {
+    async fn authorize(&self, call: &llm::ToolCall, title: Option<&str>) -> Permission {
+        self.titles.lock().unwrap().push(title.map(str::to_owned));
         self.seen
             .lock()
             .unwrap()
@@ -2196,6 +2198,146 @@ async fn tool_call_finished_event_carries_only_the_output_tail() {
         stored, full_output,
         "the stored result must keep the full output"
     );
+}
+
+/// Issues one titled call, then finishes. Records every request it is sent.
+#[derive(Default)]
+struct TitledCallApi {
+    tools: std::sync::Mutex<Vec<Vec<llm::ToolSpec>>>,
+    sent_arguments: std::sync::Mutex<Vec<String>>,
+}
+
+const TITLED_ARGUMENTS: &str = r#"{"call_title":"saying hi","command":"echo hi","kind":"read"}"#;
+
+#[async_trait]
+impl LlmApi for TitledCallApi {
+    async fn stream(&self, request: llm::LlmRequest<'_>) -> Result<llm::LlmStream, LlmError> {
+        self.tools.lock().unwrap().push(request.tools.to_vec());
+        let sent: Vec<String> = request
+            .messages
+            .iter()
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .map(|call| call.arguments.clone())
+            .collect();
+        let first_round = sent.is_empty();
+        self.sent_arguments.lock().unwrap().extend(sent);
+
+        let (event, stop_reason) = if first_round {
+            (
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-1".into()),
+                    name: Some("bash".into()),
+                    arguments: TITLED_ARGUMENTS.into(),
+                    signature: None,
+                },
+                StopReason::ToolUse,
+            )
+        } else {
+            (
+                LlmEvent::TextDelta {
+                    text: "done".into(),
+                },
+                StopReason::Stop,
+            )
+        };
+        Ok(Box::pin(futures_util::stream::iter([
+            Ok(event),
+            Ok(LlmEvent::Done {
+                stop_reason,
+                usage: None,
+                model: Some(request.model_id.to_owned()),
+            }),
+        ])))
+    }
+}
+
+/// Records the arguments the tool was run with.
+struct ArgumentRecorder(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[async_trait]
+impl tools::ToolExecutor for ArgumentRecorder {
+    async fn execute(&self, call: &llm::ToolCall) -> Result<tools::ToolOutput, tools::ToolError> {
+        self.0.lock().unwrap().push(call.arguments.clone());
+        Ok(tools::ToolOutput::Text("hi".into()))
+    }
+}
+
+/// The title is for people: the UI event and the permission prompt get it, the
+/// tool and the permission grant do not, and history keeps the model's own
+/// arguments so a resumed session can show it again.
+#[tokio::test]
+async fn a_call_title_reaches_the_ui_but_not_the_tool() {
+    let api = Arc::new(TitledCallApi::default());
+    let pm = Arc::new(RecordingPermissionManager {
+        allow: true,
+        ..RecordingPermissionManager::default()
+    });
+    let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let a = Arc::new(
+        Agent::builder(model_with_api(api.clone()))
+            .with_tools([AgentTool::new(
+                tools::bash_definition(),
+                ArgumentRecorder(executed.clone()),
+            )])
+            .permission_manager(pm.clone())
+            .build()
+            .unwrap(),
+    );
+
+    let mut stream = a.ask(a.prompt().content("hi").stream(true)).unwrap();
+    let mut started = None;
+    while let Some(event) = stream.recv().await {
+        if let AgentEvent::ToolCallStarted {
+            title, arguments, ..
+        } = event.unwrap()
+        {
+            started = Some((title, arguments));
+        }
+    }
+
+    let bare = r#"{"command":"echo hi","kind":"read"}"#.to_owned();
+    assert_eq!(started, Some((Some("saying hi".into()), bare.clone())));
+    assert_eq!(*pm.titles.lock().unwrap(), [Some("saying hi".to_owned())]);
+    assert_eq!(
+        *pm.seen.lock().unwrap(),
+        [("bash".to_owned(), bare.clone())]
+    );
+    assert_eq!(*executed.lock().unwrap(), [bare]);
+    assert_eq!(*api.sent_arguments.lock().unwrap(), [TITLED_ARGUMENTS]);
+}
+
+#[tokio::test]
+async fn every_request_asks_for_a_title_with_the_same_tools() {
+    let api = Arc::new(TitledCallApi::default());
+    let a = Arc::new(
+        Agent::builder(model_with_api(api.clone()))
+            .with_tools(crate::default_tools())
+            .build()
+            .unwrap(),
+    );
+    a.ask(a.prompt().content("hi"))
+        .unwrap()
+        .into_response()
+        .await
+        .unwrap();
+
+    let requests = api.tools.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    // An unchanged tool list is what keeps the provider's prompt cache warm.
+    assert_eq!(requests[0], requests[1]);
+    for tool in &requests[0] {
+        let llm::ToolSpec::Function(definition) = tool else {
+            panic!("the default tools are all functions");
+        };
+        let required = definition.parameters["required"].as_array().unwrap();
+        assert!(
+            required.iter().any(|field| field == "call_title"),
+            "{} does not ask for a title",
+            definition.name
+        );
+    }
 }
 
 #[tokio::test]

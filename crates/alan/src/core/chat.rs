@@ -30,6 +30,8 @@ pub enum Entry {
     ToolCall {
         id: String,
         name: String,
+        /// The model's one-line description of the call, if it wrote one.
+        title: Option<String>,
         arguments: String,
         output: String,
         status: ToolStatus,
@@ -121,18 +123,22 @@ impl ChatController {
                     {
                         self.entries.push(Entry::Reasoning(reasoning.to_owned()));
                     }
-                    for call in response.tool_calls() {
-                        self.entries.push(Entry::ToolCall {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                            output: String::new(),
-                            status: ToolStatus::Completed,
-                        });
-                    }
+                    // Text first, as it was streamed: the model writes it
+                    // before it calls tools.
                     let text = response.text();
                     if !text.is_empty() {
                         self.entries.push(Entry::Response(text));
+                    }
+                    for call in response.tool_calls() {
+                        let (title, call) = agent::split_title(call);
+                        self.entries.push(Entry::ToolCall {
+                            id: call.id,
+                            name: call.name,
+                            title,
+                            arguments: call.arguments,
+                            output: String::new(),
+                            status: ToolStatus::Completed,
+                        });
                     }
                 }
                 agent::AgentMessage::ToolResult {
@@ -342,11 +348,13 @@ impl ChatController {
                 AgentEvent::ToolCallStarted {
                     id,
                     name,
+                    title,
                     arguments,
                 } => {
                     self.entries.push(Entry::ToolCall {
                         id,
                         name,
+                        title,
                         arguments,
                         output: String::new(),
                         status: ToolStatus::Running,
@@ -384,7 +392,7 @@ impl ChatController {
                 self.busy = false;
                 // An aborted run (the stream was dropped) carries no message.
                 if matches!(error, agent::AgentError::Aborted) {
-                    Self::fail_running_tool_calls(&mut self.entries);
+                    Self::fail_running_tool_calls(&mut self.entries, "cancelled");
                     changed = true;
                 } else {
                     let message = match error {
@@ -394,6 +402,7 @@ impl ChatController {
                         _ => error.to_string(),
                     };
 
+                    Self::fail_running_tool_calls(&mut self.entries, &message);
                     self.entries.push(Entry::Error(message));
                     changed = true;
                 }
@@ -411,17 +420,17 @@ impl ChatController {
     pub fn finish_stream(&mut self) {
         if self.busy {
             self.busy = false;
-            Self::fail_running_tool_calls(&mut self.entries);
+            Self::fail_running_tool_calls(&mut self.entries, "cancelled");
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    fn fail_running_tool_calls(entries: &mut [Entry]) {
+    fn fail_running_tool_calls(entries: &mut [Entry], reason: &str) {
         for entry in entries {
             if let Entry::ToolCall { status, .. } = entry
                 && *status == ToolStatus::Running
             {
-                *status = ToolStatus::Failed("cancelled".into());
+                *status = ToolStatus::Failed(reason.to_owned());
             }
         }
     }
@@ -432,8 +441,9 @@ impl ChatController {
     pub fn disconnect_stream(&mut self) {
         if self.busy {
             self.busy = false;
-            self.entries
-                .push(Entry::Error("agent stream disconnected".into()));
+            let message = "agent stream disconnected";
+            Self::fail_running_tool_calls(&mut self.entries, message);
+            self.entries.push(Entry::Error(message.into()));
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -494,6 +504,7 @@ impl ChatController {
     ) -> bool {
         let Some(entry) = entries
             .iter_mut()
+            .rev()
             .find(|entry| matches!(entry, Entry::ToolCall { id: entry_id, .. } if entry_id == id))
         else {
             return false;
@@ -633,11 +644,7 @@ mod tests {
     fn cancelling_stream_marks_running_tool_calls_failed() {
         let mut controller = make_controller("m");
         controller.busy = true;
-        controller.apply_event(Ok(AgentEvent::ToolCallStarted {
-            id: "call-1".into(),
-            name: "bash".into(),
-            arguments: "{}".into(),
-        }));
+        controller.apply_event(Ok(tool_started("call-1", None)));
 
         controller.finish_stream();
 
@@ -649,6 +656,122 @@ mod tests {
                 ..
             }) if error == "cancelled"
         ));
+    }
+
+    fn tool_started(id: &str, title: Option<&str>) -> AgentEvent {
+        AgentEvent::ToolCallStarted {
+            id: id.into(),
+            name: "bash".into(),
+            title: title.map(str::to_owned),
+            arguments: r#"{"command":"ls"}"#.into(),
+        }
+    }
+
+    #[test]
+    fn a_started_call_keeps_the_title_the_model_gave_it() {
+        let mut controller = make_controller("m");
+        controller.apply_event(Ok(tool_started("call-1", Some("listing files"))));
+
+        assert!(matches!(
+            controller.entries().last(),
+            Some(Entry::ToolCall { title: Some(title), .. }) if title == "listing files"
+        ));
+    }
+
+    /// Some servers number calls per message, so ids repeat across rounds.
+    #[test]
+    fn a_result_settles_the_latest_call_with_its_id() {
+        let mut controller = make_controller("m");
+        for output in ["first", "second"] {
+            controller.apply_event(Ok(tool_started("call_0", None)));
+            controller.apply_event(Ok(AgentEvent::ToolCallFinished {
+                id: "call_0".into(),
+                output: output.into(),
+            }));
+        }
+
+        let outputs: Vec<_> = controller
+            .entries()
+            .iter()
+            .map(|entry| match entry {
+                Entry::ToolCall { output, status, .. } => (output.as_str(), status.clone()),
+                other => panic!("expected a tool call, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                ("first", ToolStatus::Completed),
+                ("second", ToolStatus::Completed)
+            ]
+        );
+    }
+
+    /// A call left running after its run ended would show a spinner forever.
+    #[test]
+    fn a_failed_or_dropped_run_leaves_no_call_running() {
+        let settled = |controller: &ChatController| {
+            controller.entries().iter().all(|entry| {
+                !matches!(
+                    entry,
+                    Entry::ToolCall {
+                        status: ToolStatus::Running,
+                        ..
+                    }
+                )
+            })
+        };
+
+        let mut failed = make_controller("m");
+        failed.busy = true;
+        failed.apply_event(Ok(tool_started("call-1", None)));
+        failed.apply_event(Err(agent::AgentError::ToolNotFound("bash".into())));
+        assert!(settled(&failed), "{:?}", failed.entries());
+
+        let mut dropped = make_controller("m");
+        dropped.busy = true;
+        dropped.apply_event(Ok(tool_started("call-1", None)));
+        dropped.disconnect_stream();
+        assert!(settled(&dropped), "{:?}", dropped.entries());
+    }
+
+    /// Restoring must rebuild what the live run showed: the model writes its
+    /// text before it calls tools, and titles live in the saved arguments.
+    #[test]
+    fn a_restored_turn_reads_like_the_live_one() {
+        let mut message = llm::Message::assistant_with_tool_calls_and_reasoning(
+            Some("Let me look.".into()),
+            vec![llm::ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: r#"{"call_title":"listing files","command":"ls"}"#.into(),
+                signature: None,
+            }],
+            None,
+            Vec::new(),
+        );
+        message.reasoning = Some("hmm".into());
+
+        let mut restored = make_controller("m");
+        restored.apply_restored(
+            vec![agent::AgentMessage::Assistant(
+                llm::LlmResponse::from_message(message),
+            )],
+            Default::default(),
+            "m".into(),
+            None,
+        );
+
+        let mut live = make_controller("m");
+        live.apply_event(Ok(AgentEvent::ReasoningDelta("hmm".into())));
+        live.apply_event(Ok(AgentEvent::TextDelta("Let me look.".into())));
+        live.apply_event(Ok(tool_started("call-1", Some("listing files"))));
+        live.apply_event(Ok(AgentEvent::ToolCallFinished {
+            id: "call-1".into(),
+            output: String::new(),
+        }));
+
+        assert_eq!(restored.entries(), live.entries());
     }
 
     #[test]

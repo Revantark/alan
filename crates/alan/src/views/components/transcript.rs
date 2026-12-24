@@ -7,69 +7,171 @@
 
 use std::ops::Range;
 
+use super::text::wrap_text;
+use super::tool_run::{draw_spinner, run_lines};
 use crate::core::Entry;
+use crate::core::tool_display::{ToolRun, run_length};
 use crate::views::theme;
 use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+
+/// Everything besides the entries that decides how the transcript is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LayoutInputs {
+    pub revision: u64,
+    pub width: u16,
+    /// The agent is working, so a run at the end may still grow.
+    pub live: bool,
+    /// Tool calls are listed under their run.
+    pub open: bool,
+}
+
+/// Entries drawn together: a whole run of tool calls, or one other entry.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    first_entry: usize,
+    entry_count: usize,
+    first_line: usize,
+    is_run: bool,
+}
+
+/// A place in the transcript that survives lines moving around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Anchor {
+    entry: usize,
+    offset: usize,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct TranscriptLayout {
-    width: u16,
-    revision: u64,
+    inputs: Option<LayoutInputs>,
     entries: Vec<Entry>,
-    line_offsets: Vec<usize>,
+    blocks: Vec<Block>,
     lines: Vec<Line<'static>>,
+    /// Lines with a spinner, which turns without wrapping anything again.
+    spinning: Vec<usize>,
+}
+
+impl Block {
+    /// Whether the block would come out the same now that only the first
+    /// `unchanged` entries are known to be. A run also depends on the entry
+    /// after it, which may join it.
+    fn is_current(&self, unchanged: usize) -> bool {
+        let end = self.first_entry + self.entry_count;
+        end + usize::from(self.is_run) <= unchanged
+    }
 }
 
 impl TranscriptLayout {
-    pub(super) fn sync(&mut self, entries: &[Entry], revision: u64, width: u16) {
-        if self.width == width && self.revision == revision {
+    pub(super) fn sync(&mut self, entries: &[Entry], inputs: LayoutInputs) {
+        if self.inputs == Some(inputs) {
             return;
         }
-        if self.width != width {
-            self.rebuild(entries, revision, width);
-            return;
-        }
+        let same_shape = self
+            .inputs
+            .is_some_and(|old| old.width == inputs.width && old.open == inputs.open);
+        self.inputs = Some(inputs);
 
-        let unchanged = self
-            .entries
+        let unchanged = if same_shape {
+            self.entries
+                .iter()
+                .zip(entries)
+                .take_while(|(cached, entry)| cached == entry)
+                .count()
+        } else {
+            0
+        };
+        let current = self
+            .blocks
             .iter()
-            .zip(entries)
-            .take_while(|(cached, entry)| cached == entry)
+            .take_while(|block| block.is_current(unchanged))
             .count();
-        if unchanged == self.entries.len() && unchanged == entries.len() {
-            self.revision = revision;
+        self.keep_blocks(current);
+        self.append(entries, inputs);
+    }
+
+    fn keep_blocks(&mut self, count: usize) {
+        let Some(dropped) = self.blocks.get(count).copied() else {
             return;
-        }
-
-        let line_start = self.line_offsets[unchanged];
-        self.entries.truncate(unchanged);
-        self.line_offsets.truncate(unchanged + 1);
-        self.lines.truncate(line_start);
-        self.append(&entries[unchanged..], width);
-        self.revision = revision;
+        };
+        self.blocks.truncate(count);
+        self.entries.truncate(dropped.first_entry);
+        self.lines.truncate(dropped.first_line);
+        self.spinning.retain(|line| *line < dropped.first_line);
     }
 
-    fn rebuild(&mut self, entries: &[Entry], revision: u64, width: u16) {
-        self.width = width;
-        self.revision = revision;
-        self.entries.clear();
-        self.line_offsets.clear();
-        self.line_offsets.push(0);
-        self.lines.clear();
-        self.append(entries, width);
-    }
-
-    fn append(&mut self, entries: &[Entry], width: u16) {
-        let width = usize::from(width.max(1));
+    /// Draw the entries that are not cached yet.
+    fn append(&mut self, entries: &[Entry], inputs: LayoutInputs) {
+        let width = usize::from(inputs.width.max(1));
         let content_width = width.saturating_sub(theme::CHAT_PADDING * 2).max(1);
-        for entry in entries {
-            self.lines.extend(wrap_entry(entry, width, content_width));
-            self.entries.push(entry.clone());
-            self.line_offsets.push(self.lines.len());
+
+        while self.entries.len() < entries.len() {
+            let first_entry = self.entries.len();
+            let first_line = self.lines.len();
+            let run = run_length(&entries[first_entry..]);
+            let entry_count = run.max(1);
+
+            if run == 0 {
+                let lines = wrap_entry(&entries[first_entry], width, content_width);
+                self.lines.extend(lines);
+            } else {
+                self.append_run(entries, first_entry..first_entry + run, inputs);
+            }
+
+            self.entries
+                .extend_from_slice(&entries[first_entry..first_entry + entry_count]);
+            self.blocks.push(Block {
+                first_entry,
+                entry_count,
+                first_line,
+                is_run: run > 0,
+            });
         }
+    }
+
+    fn append_run(&mut self, entries: &[Entry], range: Range<usize>, inputs: LayoutInputs) {
+        let before = range.start.checked_sub(1).map(|index| &entries[index]);
+        let after = entries.get(range.end);
+        let run = ToolRun::new(&entries[range], inputs.live && after.is_none());
+        let drawn = run_lines(&run, inputs.open, usize::from(inputs.width.max(1)));
+
+        if !has_own_gap(before) {
+            self.lines.push(Line::default());
+        }
+        let first_line = self.lines.len();
+        self.spinning
+            .extend(drawn.spinning.iter().map(|line| first_line + line));
+        self.lines.extend(drawn.lines);
+        if !has_own_gap(after) {
+            self.lines.push(Line::default());
+        }
+    }
+
+    /// The place drawn at `line`, to find it again after a redraw.
+    pub(super) fn anchor_at(&self, line: usize) -> Option<Anchor> {
+        let after = self.blocks.partition_point(|b| b.first_line <= line);
+        let block = self.blocks.get(after.checked_sub(1)?)?;
+        Some(Anchor {
+            entry: block.first_entry,
+            offset: line - block.first_line,
+        })
+    }
+
+    /// Where `anchor` is drawn now, or the last line of its block when the
+    /// block has become shorter.
+    pub(super) fn line_of(&self, anchor: Anchor) -> usize {
+        let after = self
+            .blocks
+            .partition_point(|b| b.first_entry <= anchor.entry);
+        let Some(block) = after.checked_sub(1).and_then(|i| self.blocks.get(i)) else {
+            return 0;
+        };
+        let end = self
+            .blocks
+            .get(after)
+            .map_or(self.lines.len(), |next| next.first_line);
+        (block.first_line + anchor.offset).min(end.saturating_sub(1))
     }
 
     pub(super) fn height(&self) -> usize {
@@ -80,10 +182,30 @@ impl TranscriptLayout {
         &self.lines
     }
 
-    pub(super) fn viewport(&self, scroll: usize, height: usize) -> Vec<Line<'static>> {
+    /// The visible lines, with every spinner showing `spinner`.
+    pub(super) fn viewport(
+        &self,
+        scroll: usize,
+        height: usize,
+        spinner: &'static str,
+    ) -> Vec<Line<'static>> {
         let end = scroll.saturating_add(height).min(self.lines.len());
-        self.lines[scroll.min(end)..end].to_vec()
+        let start = scroll.min(end);
+        let mut visible = self.lines[start..end].to_vec();
+        for line in self.spinning.iter().filter(|l| (start..end).contains(l)) {
+            draw_spinner(&mut visible[line - start], spinner);
+        }
+        visible
     }
+}
+
+/// Whether an entry already draws a blank line towards its neighbours. A
+/// prompt does not, and neither does the edge of the transcript.
+fn has_own_gap(entry: Option<&Entry>) -> bool {
+    matches!(
+        entry,
+        Some(Entry::Response(_) | Entry::Reasoning(_) | Entry::Info(_) | Entry::Error(_))
+    )
 }
 
 pub(super) fn scrollbar_position(scroll: usize, max_scroll: usize, content_height: usize) -> usize {
@@ -146,67 +268,10 @@ fn wrap_entry(entry: &Entry, width: usize, content_width: usize) -> Vec<Line<'st
             lines.push(Line::default());
             lines
         }
-        Entry::ToolCall {
-            name,
-            arguments,
-            output,
-            status,
-            ..
-        } => {
-            let (background, foreground) = match status {
-                crate::core::chat::ToolStatus::Running => (theme::TOOL_BG, theme::TOOL_FG),
-                crate::core::chat::ToolStatus::Completed => {
-                    (theme::TOOL_DONE_BG, theme::TOOL_DONE_FG)
-                }
-                crate::core::chat::ToolStatus::Failed(_) => {
-                    (theme::TOOL_ERROR_BG, theme::TOOL_ERROR_FG)
-                }
-            };
-            let mut lines = vec![tool_line("", width, foreground, background)];
-            let argument_summary = compact_arguments(name, arguments);
-
-            if name == "bash" {
-                if !argument_summary.is_empty() {
-                    for line in wrap_text(&argument_summary, content_width.saturating_sub(2)) {
-                        lines.push(tool_detail_line(&line, width, foreground, background));
-                    }
-                }
-            } else {
-                let status_color = match status {
-                    crate::core::chat::ToolStatus::Running => Color::Yellow,
-                    crate::core::chat::ToolStatus::Completed => foreground,
-                    crate::core::chat::ToolStatus::Failed(_) => foreground,
-                };
-                lines.push(tool_header(name, width, status_color, background));
-                if !argument_summary.is_empty() {
-                    for line in wrap_text(&argument_summary, content_width.saturating_sub(2)) {
-                        lines.push(tool_detail_line(&line, width, foreground, background));
-                    }
-                }
-            }
-
-            match status {
-                crate::core::chat::ToolStatus::Failed(error) => {
-                    for line in wrap_text(error, content_width.saturating_sub(2)) {
-                        lines.push(tool_detail_line(&line, width, foreground, background));
-                    }
-                }
-                _ if output.is_empty() => {
-                    lines.push(tool_detail_line(
-                        "(no output)",
-                        width,
-                        foreground,
-                        background,
-                    ));
-                }
-                _ => {
-                    for line in wrap_text(output, content_width.saturating_sub(2)) {
-                        lines.push(tool_detail_line(&line, width, foreground, background));
-                    }
-                }
-            }
-            lines.push(tool_line("", width, foreground, background));
-            lines
+        // Drawn as part of its run.
+        Entry::ToolCall { .. } => {
+            let run = ToolRun::new(std::slice::from_ref(entry), false);
+            run_lines(&run, false, width).lines
         }
         Entry::Error(text) => {
             let mut lines = vec![Line::default()];
@@ -240,64 +305,6 @@ fn indented_line(text: &str, foreground: Color) -> Line<'static> {
         format!("{}{}", " ".repeat(theme::CHAT_PADDING), text),
         Style::default().fg(foreground),
     ))
-}
-
-fn compact_arguments(name: &str, arguments: &str) -> String {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return arguments.to_owned();
-    };
-
-    match name {
-        "bash" => value
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .map(|command| format!("$ {command}"))
-            .unwrap_or_default(),
-        "read" | "write" => value
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(|path| format!("{name}: {path}"))
-            .unwrap_or_default(),
-        _ => value.to_string(),
-    }
-}
-
-fn tool_header(name: &str, width: usize, foreground: Color, background: Color) -> Line<'static> {
-    let content = format!("{}▸ {name}", " ".repeat(theme::CHAT_PADDING));
-    Line::from(Span::styled(
-        pad_line(&content, width),
-        Style::default().fg(foreground).bg(background).bold(),
-    ))
-}
-
-fn tool_line(text: &str, width: usize, foreground: Color, background: Color) -> Line<'static> {
-    let content = format!("{}{}", " ".repeat(theme::CHAT_PADDING), text);
-    let used_width = Line::from(content.as_str()).width();
-    let trailing = " ".repeat(width.saturating_sub(used_width));
-    Line::from(vec![
-        Span::styled(content, Style::default().fg(foreground).bg(background)),
-        Span::styled(trailing, Style::default().bg(background)),
-    ])
-}
-
-fn tool_detail_line(
-    text: &str,
-    width: usize,
-    foreground: Color,
-    background: Color,
-) -> Line<'static> {
-    let content = format!("{}{}{}", " ".repeat(theme::CHAT_PADDING), "  ", text);
-    let used_width = Line::from(content.as_str()).width();
-    let trailing = " ".repeat(width.saturating_sub(used_width));
-    Line::from(vec![
-        Span::styled(content, Style::default().fg(foreground).bg(background)),
-        Span::styled(trailing, Style::default().bg(background)),
-    ])
-}
-
-fn pad_line(text: &str, width: usize) -> String {
-    let used_width = Line::from(text).width();
-    format!("{text}{}", " ".repeat(width.saturating_sub(used_width)))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -539,33 +546,6 @@ fn push_styled_range(
     }
 }
 
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let mut wrapped = Vec::new();
-    for source_line in text.lines() {
-        if source_line.is_empty() {
-            wrapped.push(String::new());
-            continue;
-        }
-
-        let mut current = String::new();
-        let mut current_width = 0;
-        for character in source_line.chars() {
-            let character_width = character.width().unwrap_or(0);
-            if current_width > 0 && current_width + character_width > width {
-                wrapped.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            current.push(character);
-            current_width += character_width;
-        }
-        wrapped.push(current);
-    }
-    if wrapped.is_empty() {
-        wrapped.push(String::new());
-    }
-    wrapped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,48 +607,340 @@ mod tests {
         assert_eq!(scrollbar_position(80, 80, 100), 99);
     }
 
-    #[test]
-    fn wraps_by_display_width_without_splitting_utf8() {
-        assert_eq!(wrap_text("abcdef", 3), ["abc", "def"]);
-        assert_eq!(wrap_text("界界界", 4), ["界界", "界"]);
+    fn tool(title: &str, status: ToolStatus) -> Entry {
+        Entry::ToolCall {
+            id: title.into(),
+            name: "bash".into(),
+            title: Some(title.into()),
+            arguments: r#"{"command":"ls"}"#.into(),
+            output: String::new(),
+            status,
+        }
+    }
+
+    fn done(title: &str) -> Entry {
+        tool(title, ToolStatus::Completed)
+    }
+
+    fn running(title: &str) -> Entry {
+        tool(title, ToolStatus::Running)
+    }
+
+    /// Settled, closed and 80 columns wide.
+    fn inputs(revision: u64) -> LayoutInputs {
+        LayoutInputs {
+            revision,
+            width: 80,
+            live: false,
+            open: false,
+        }
+    }
+
+    fn live(revision: u64) -> LayoutInputs {
+        LayoutInputs {
+            live: true,
+            ..inputs(revision)
+        }
+    }
+
+    fn texts(layout: &TranscriptLayout) -> Vec<String> {
+        layout
+            .lines()
+            .iter()
+            .map(|line| {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                text.trim().to_owned()
+            })
+            .collect()
+    }
+
+    fn laid_out(entries: &[Entry], inputs: LayoutInputs) -> Vec<String> {
+        let mut layout = TranscriptLayout::default();
+        layout.sync(entries, inputs);
+        texts(&layout)
+    }
+
+    /// Overwrite a cached line, to see later whether it was drawn again.
+    fn plant(layout: &mut TranscriptLayout, text: &str) {
+        let line = texts(layout)
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("no line {text:?} in {:?}", texts(layout)));
+        layout.lines[line] = Line::from("planted");
     }
 
     #[test]
     fn transcript_layout_reuses_unchanged_entries() {
-        let entries = vec![
-            Entry::Prompt("first".into()),
-            Entry::ToolCall {
-                id: "call-1".into(),
-                name: "bash".into(),
-                arguments: r#"{\"command\":\"echo first\"}"#.into(),
-                output: "first output".into(),
-                status: ToolStatus::Completed,
-            },
-        ];
+        let mut entries = vec![Entry::Prompt("first".into()), done("one")];
         let mut layout = TranscriptLayout::default();
-        layout.sync(&entries, 1, 80);
-        let cached_first = layout.lines[..layout.line_offsets[1]].to_vec();
+        layout.sync(&entries, inputs(1));
+        plant(&mut layout, "first");
 
-        let mut changed = entries.clone();
-        changed.push(Entry::Response("second".into()));
-        layout.sync(&changed, 2, 80);
+        entries.push(Entry::Response("second".into()));
+        layout.sync(&entries, inputs(2));
 
-        assert_eq!(
-            &layout.lines[..layout.line_offsets[1]],
-            cached_first.as_slice()
-        );
-        assert_eq!(layout.entries, changed);
+        assert!(texts(&layout).contains(&"planted".to_owned()));
+        assert_eq!(layout.entries, entries);
     }
 
     #[test]
     fn transcript_layout_rebuilds_on_width_change() {
         let entries = vec![Entry::Response("abcdefgh".into())];
         let mut layout = TranscriptLayout::default();
-        layout.sync(&entries, 1, 12);
+        let narrow = LayoutInputs {
+            width: 12,
+            ..inputs(1)
+        };
+        layout.sync(&entries, narrow);
         let narrow_height = layout.height();
-        layout.sync(&entries, 1, 80);
+        layout.sync(&entries, inputs(1));
 
         assert!(layout.height() < narrow_height);
+    }
+
+    #[test]
+    fn calls_are_summed_up_between_the_things_to_read() {
+        let entries = [
+            done("one"),
+            done("two"),
+            Entry::Reasoning("The port is taken.".into()),
+            done("checking the port"),
+            Entry::Response("Postgres uses it.".into()),
+        ];
+
+        assert_eq!(
+            laid_out(&entries, inputs(1)),
+            [
+                "",
+                "✓ Ran 2 tools",
+                "",
+                "The port is taken.",
+                "",
+                "✓ checking the port",
+                "",
+                "Postgres uses it.",
+                "",
+            ]
+        );
+    }
+
+    /// A prompt brings no blank line of its own, unlike everything else.
+    #[test]
+    fn a_run_is_set_apart_from_the_prompts_around_it() {
+        let entries = [
+            Entry::Prompt("go".into()),
+            done("one"),
+            Entry::Prompt("stop".into()),
+        ];
+
+        assert_eq!(
+            laid_out(&entries, inputs(1)),
+            ["", "go", "", "", "✓ one", "", "", "stop", ""]
+        );
+    }
+
+    #[test]
+    fn the_next_call_replaces_the_line_of_a_live_run() {
+        let mut entries = vec![Entry::Prompt("go".into()), running("one")];
+        let mut layout = TranscriptLayout::default();
+        layout.sync(&entries, live(1));
+        let height = layout.height();
+
+        entries[1] = done("one");
+        entries.push(running("two"));
+        layout.sync(&entries, live(2));
+
+        assert_eq!(layout.height(), height, "the line must not move");
+        assert!(texts(&layout).iter().any(|line| line.ends_with(" two")));
+        assert!(!texts(&layout).iter().any(|line| line.ends_with(" one")));
+    }
+
+    /// A turn can end on a tool call, so nothing follows the run to close it.
+    #[test]
+    fn a_run_settles_when_the_agent_stops() {
+        let entries = [done("one"), done("two")];
+        let mut layout = TranscriptLayout::default();
+        layout.sync(&entries, live(1));
+        assert!(texts(&layout).contains(&"✓ two".to_owned()));
+
+        layout.sync(&entries, inputs(1));
+        assert!(texts(&layout).contains(&"✓ Ran 2 tools".to_owned()));
+    }
+
+    #[test]
+    fn a_new_turn_does_not_reopen_an_earlier_run() {
+        let entries = [done("one"), done("two"), Entry::Prompt("next".into())];
+        assert!(laid_out(&entries, live(1)).contains(&"✓ Ran 2 tools".to_owned()));
+    }
+
+    #[test]
+    fn a_spinner_tick_wraps_nothing_again() {
+        let entries = [Entry::Prompt("go".into()), running("one")];
+        let mut layout = TranscriptLayout::default();
+        layout.sync(&entries, live(1));
+        plant(&mut layout, "go");
+
+        layout.sync(&entries, live(1));
+
+        assert!(texts(&layout).contains(&"planted".to_owned()));
+        let drawn = |frame| {
+            let lines = layout.viewport(0, layout.height(), frame);
+            let text: Vec<String> = lines.iter().map(Line::to_string).collect();
+            text.join("\n")
+        };
+        assert!(drawn("⠙").contains("⠙ one"));
+        assert!(drawn("⠹").contains("⠹ one"));
+    }
+
+    #[test]
+    fn the_spinner_is_found_when_scrolled() {
+        let entries = [Entry::Prompt("go".into()), running("one")];
+        let mut layout = TranscriptLayout::default();
+        layout.sync(&entries, live(1));
+
+        let lines = layout.viewport(2, 3, "⠹");
+        assert!(lines.iter().any(|line| line.to_string().contains("⠹ one")));
+        // Scrolled past it.
+        assert!(layout.viewport(5, 3, "⠹").len() <= 1);
+    }
+
+    #[test]
+    fn a_change_in_one_run_leaves_earlier_runs_alone() {
+        let mut entries = vec![done("one"), Entry::Reasoning("hmm".into()), running("two")];
+        let mut layout = TranscriptLayout::default();
+        layout.sync(&entries, live(1));
+        plant(&mut layout, "✓ one");
+
+        entries[2] = done("two");
+        layout.sync(&entries, live(2));
+
+        assert!(texts(&layout).contains(&"planted".to_owned()));
+        assert!(texts(&layout).contains(&"✓ two".to_owned()));
+    }
+
+    /// The cache is only an optimisation: after every step of a turn it must
+    /// hold exactly what drawing from scratch would give.
+    #[test]
+    fn updating_step_by_step_equals_drawing_from_scratch() {
+        let steps: Vec<(Vec<Entry>, bool)> = {
+            let prompt = Entry::Prompt("go".into());
+            let blank = Entry::Reasoning("\n".into());
+            let thought = Entry::Reasoning("\nhmm".into());
+            let answer = Entry::Response("done".into());
+            vec![
+                (vec![prompt.clone()], true),
+                (vec![prompt.clone(), running("a")], true),
+                (vec![prompt.clone(), done("a")], true),
+                (vec![prompt.clone(), done("a"), running("b")], true),
+                (vec![prompt.clone(), done("a"), done("b"), blank], true),
+                // The blank reasoning turns into something to read.
+                (
+                    vec![prompt.clone(), done("a"), done("b"), thought.clone()],
+                    true,
+                ),
+                (
+                    vec![
+                        prompt.clone(),
+                        done("a"),
+                        done("b"),
+                        thought.clone(),
+                        running("c"),
+                    ],
+                    true,
+                ),
+                (
+                    vec![
+                        prompt.clone(),
+                        done("a"),
+                        done("b"),
+                        thought.clone(),
+                        done("c"),
+                        answer.clone(),
+                    ],
+                    true,
+                ),
+                (
+                    vec![
+                        prompt.clone(),
+                        done("a"),
+                        done("b"),
+                        thought,
+                        done("c"),
+                        answer,
+                    ],
+                    false,
+                ),
+                // A fresh session replaces everything.
+                (vec![prompt], false),
+                (vec![], false),
+            ]
+        };
+
+        for open in [false, true] {
+            let mut cached = TranscriptLayout::default();
+            for (revision, (entries, live)) in steps.iter().enumerate() {
+                let inputs = LayoutInputs {
+                    revision: revision as u64,
+                    width: 80,
+                    live: *live,
+                    open,
+                };
+                cached.sync(entries, inputs);
+                let mut fresh = TranscriptLayout::default();
+                fresh.sync(entries, inputs);
+
+                assert!(entries.is_empty() || fresh.height() > 0);
+                assert_eq!(cached.lines, fresh.lines, "step {revision}, open {open}");
+                assert_eq!(cached.spinning, fresh.spinning, "step {revision}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_in_the_transcript_is_found_again_after_opening() {
+        let entries = [
+            Entry::Prompt("go".into()),
+            done("one"),
+            done("two"),
+            Entry::Response("the answer".into()),
+        ];
+        let mut layout = TranscriptLayout::default();
+        layout.sync(&entries, inputs(1));
+        let answer = |layout: &TranscriptLayout| {
+            texts(layout)
+                .iter()
+                .position(|line| line == "the answer")
+                .expect("the answer is drawn")
+        };
+        let closed_line = answer(&layout);
+        let anchor = layout.anchor_at(closed_line).expect("an anchor");
+
+        layout.sync(
+            &entries,
+            LayoutInputs {
+                open: true,
+                ..inputs(1)
+            },
+        );
+
+        assert!(answer(&layout) > closed_line, "opening adds lines above");
+        assert_eq!(layout.line_of(anchor), answer(&layout));
+    }
+
+    #[test]
+    fn a_place_inside_a_closed_run_falls_back_to_the_run() {
+        let entries = [done("one"), done("two"), Entry::Response("x".into())];
+        let mut layout = TranscriptLayout::default();
+        let open = LayoutInputs {
+            open: true,
+            ..inputs(1)
+        };
+        layout.sync(&entries, open);
+        let anchor = layout.anchor_at(5).expect("an anchor");
+
+        layout.sync(&entries, inputs(1));
+
+        assert!(layout.line_of(anchor) <= 1, "{}", layout.line_of(anchor));
     }
 
     #[test]
