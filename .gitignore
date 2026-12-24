@@ -2,3 +2,4 @@
 plans
 /sum*
 Cargo.toml.orig
+__pycache__/

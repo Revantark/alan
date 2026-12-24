@@ -43,6 +43,17 @@ cargo test -p tools
 cargo test -p alan-tui
 ```
 
+After changing what the chat or the permission prompt shows, also drive the
+real app (needs tmux and Python 3; no account, and saved data is not touched):
+
+```bash
+cargo build -p alan
+python3 scripts/verify-tui/verify.py            # or name some cases
+```
+
+It runs Alan in a detached tmux session against a scripted model server. Add a
+scenario to `server.py` and a case to `verify.py` for new behavior.
+
 Run formatting and checks after Rust code changes. Do not run release or destructive Git commands unless requested.
 
 ### Model selection
@@ -148,6 +159,7 @@ auto-includes it in release archives.
 - Scrollable chat history.
 - User messages with padded background.
 - Assistant messages without background, aligned with user content.
+- Tool calls as one line per run (see below).
 - Bottom editor area with background.
 - Status line above editor.
 - Input cursor placement.
@@ -155,6 +167,13 @@ auto-includes it in release archives.
 `ChatView` (`views/components/chat_view/`) owns the chat session: the
 `ChatController` and the agent stream. `PromptEditor` owns input. Overlays
 such as login and providers live beside `root.rs`.
+
+Consecutive tool calls form a run, drawn as one line: the current call's title
+while it is live, then "Ran X tools", or the title when there was one call.
+Anything readable ends a run, reasoning included; whitespace-only output does
+not. `core::tool_display` groups the entries and describes calls,
+`views/components/tool_run.rs` draws them, and `TranscriptLayout` caches lines
+per run. `Ctrl+O` lists the calls.
 
 Keep UI simple. Avoid borders, unnecessary widgets, and premature abstraction.
 
@@ -167,6 +186,10 @@ Keep UI simple. Avoid borders, unnecessary widgets, and premature abstraction.
 - Supports system prompt and skills.
 - Supports tools through `AgentTool`.
 - Executes tool calls in rounds.
+- Asks the model for a one-line title per call. `tool_title` adds the reserved
+  `call_title` argument to every function tool's schema and splits it off again
+  before the call is authorized or run, so tools and grants never see it.
+  History keeps the arguments as the model wrote them.
 - Limits tool rounds with `max_tool_rounds`.
 - Streams events, supports abort, and persists sessions under
   `<data dir>/sessions` (append-only JSONL), where the data dir is
