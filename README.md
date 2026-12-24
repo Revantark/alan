@@ -127,6 +127,17 @@ ALAN_PROFILE=fast alan -p "Summarize the failing test"
 
 Note: ALAN_PROFILE overrides other env variables.
 
+### Tool calls
+
+Alan shows what the agent is doing instead of listing its tool calls. While tools run, one line says what the current one is for; when the agent moves on, that line becomes a count:
+
+```text
+⠹ checking if docker is installed
+✓ Ran 3 tools
+```
+
+A single call keeps its sentence, and a red `✗` means the last call failed. Press `Ctrl+O` to see every call with its command and output, and again to close them. The sentences come from the model; when it leaves one out, Alan shows the command.
+
 ### Headless mode
 
 Run a single prompt without the TUI. All tool calls are approved without asking; only the final answer is printed to stdout.
@@ -144,6 +155,8 @@ Alan provides three policies to handle tool call permissions.
 - **# Strict** — only exact previously-approved commands are allowed; approving an edit tool once unlocks all edit tools (file edits only, not commands).
 
 A single tool call may chain several commands (`cargo test && cargo run`, or with `||`, `;`, `|`). Each chained command is granted and checked separately, and the call runs only if every one of them is allowed, so approving `cargo test && cargo run` stores two grants and the next call runs without prompting. Splitting is deliberately shallow: subshells, redirections and `$(...)` are not parsed, so such a command stays one opaque grant rather than being partly authorized.
+
+The prompt shows the command that will run under the model's own description of it. Long commands are shortened there; `Ctrl+O` shows them in full before you answer.
 
 Grants persist per-project at `<data dir>/projects/<pwd-hash>/permissions.json`. The current policy is shown as a glyph in the status line.
 

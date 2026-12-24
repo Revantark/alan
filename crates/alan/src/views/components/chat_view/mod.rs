@@ -516,10 +516,11 @@ impl Component<AlanAction> for ChatView {
                 + editor_rows
                 + EDITOR_BOTTOM_PAD,
         );
-        let permission_height = self.pending_permission.as_ref().map_or(0, |request| {
-            let band = permissions::band_lines(request, area.width, permission_room);
-            u16::try_from(band.len()).unwrap_or(u16::MAX)
-        });
+        let permission_height = self
+            .permission
+            .filter(|_| self.pending_permission.is_some())
+            .and_then(|prompt| cx.read(prompt, |p| p.rows(area.width, permission_room)))
+            .unwrap_or(0);
 
         let [
             chat_area,

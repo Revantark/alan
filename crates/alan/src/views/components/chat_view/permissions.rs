@@ -18,6 +18,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Block;
 use ratatui::widgets::Padding;
 use ratatui::widgets::Paragraph;
+use std::cell::RefCell;
 
 /// Rows of the command shown before the rest is left to Ctrl+O.
 const MAX_COMMAND_ROWS: usize = 6;
@@ -34,23 +35,23 @@ const OPTIONS: [&str; 6] = [
     "Stop[0]",
 ];
 
-/// The band for `request`, in at most `max_rows` rows unless even one row of the
-/// command does not fit next to the options: those are always shown.
-pub fn band_lines(request: &PermissionRequest, width: u16, max_rows: u16) -> Vec<Line<'static>> {
-    let text_width = usize::from(width.saturating_sub(BAND_PADDING * 2)).max(1);
-    let heading = match &request.title {
-        Some(title) => format!("Permission required: {title}"),
-        None => "Permission required:".to_owned(),
-    };
+/// Lay out the band in `max_rows` rows. When they do not suffice the options and
+/// the command stay, and the heading goes.
+fn band_lines(
+    title: Option<&str>,
+    command: &[String],
+    text_width: usize,
+    max_rows: u16,
+) -> Vec<Line<'static>> {
     let options = wrap_options(text_width);
-    let command = wrap_text(
-        &describe_call(&request.name, &request.arguments),
-        text_width,
-    );
-
-    let command_rows = usize::from(max_rows)
-        .saturating_sub(2 + options.len())
-        .clamp(2, MAX_COMMAND_ROWS + 1);
+    let room = usize::from(max_rows).saturating_sub(options.len());
+    let wanted = command.len().min(MAX_COMMAND_ROWS + 1);
+    let has_heading = room > wanted.min(2);
+    let has_gap = room > wanted.min(2) + 1;
+    let command_rows = room
+        .saturating_sub(usize::from(has_heading) + usize::from(has_gap))
+        .clamp(1, wanted.max(1));
+    // The last row says what is hidden, if anything is.
     let shown = if command.len() <= command_rows {
         command.len()
     } else {
@@ -59,15 +60,24 @@ pub fn band_lines(request: &PermissionRequest, width: u16, max_rows: u16) -> Vec
     let hidden = command.len() - shown;
 
     let key_style = Style::default().fg(theme::PROMPT_FG);
-    let mut lines = vec![
-        Line::default(),
-        Line::styled(truncate_single_line(&heading, text_width), key_style.bold()),
-    ];
+    let mut lines = Vec::new();
+    if has_gap {
+        lines.push(Line::default());
+    }
+    if has_heading {
+        let heading = match title {
+            Some(title) => format!("Permission required: {title}"),
+            None => "Permission required:".to_owned(),
+        };
+        lines.push(Line::styled(
+            truncate_single_line(&heading, text_width),
+            key_style.bold(),
+        ));
+    }
     lines.extend(
-        command
-            .into_iter()
-            .take(shown)
-            .map(|line| Line::styled(line, Style::default().fg(theme::EDITOR_FG))),
+        command[..shown]
+            .iter()
+            .map(|line| Line::styled(line.clone(), Style::default().fg(theme::EDITOR_FG))),
     );
     if hidden > 0 {
         let more = format!("… {hidden} more lines, Ctrl+O shows all");
@@ -103,16 +113,44 @@ fn wrap_options(width: usize) -> Vec<String> {
 /// the request instead of typing into the prompt editor.
 pub struct PermissionPrompt {
     request: Option<PermissionRequest>,
+    /// The request's command wrapped at a width. The screen is drawn many times
+    /// a second while the prompt is open, and a command can be very long.
+    wrapped: RefCell<Option<(usize, Vec<String>)>>,
 }
 
 impl PermissionPrompt {
     pub fn new() -> Self {
-        Self { request: None }
+        Self {
+            request: None,
+            wrapped: RefCell::new(None),
+        }
+    }
+
+    fn lines(&self, width: u16, max_rows: u16) -> Vec<Line<'static>> {
+        let Some(request) = &self.request else {
+            return Vec::new();
+        };
+        let text_width = usize::from(width.saturating_sub(BAND_PADDING * 2)).max(1);
+
+        let mut wrapped = self.wrapped.borrow_mut();
+        if !matches!(&*wrapped, Some((width, _)) if *width == text_width) {
+            let command = describe_call(&request.name, &request.arguments);
+            *wrapped = Some((text_width, wrap_text(&command, text_width)));
+        }
+        let command = wrapped.as_ref().map_or(&[][..], |(_, lines)| lines);
+        band_lines(request.title.as_deref(), command, text_width, max_rows)
+    }
+
+    /// Rows the band needs, at most `max_rows` unless the options alone take
+    /// more.
+    pub fn rows(&self, width: u16, max_rows: u16) -> u16 {
+        u16::try_from(self.lines(width, max_rows).len()).unwrap_or(u16::MAX)
     }
 
     /// Show a pending request; the band renders and takes focus.
     pub fn show(&mut self, request: PermissionRequest) {
         self.request = Some(request);
+        self.wrapped.replace(None);
     }
 }
 
@@ -157,11 +195,10 @@ impl Component<AlanAction> for PermissionPrompt {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, _cx: &RenderContext<'_, '_, AlanAction>) {
-        let Some(request) = &self.request else {
+        if self.request.is_none() {
             return;
-        };
-
-        let lines = band_lines(request, area.width, area.height);
+        }
+        let lines = self.lines(area.width, area.height);
         let prompt = Paragraph::new(lines)
             .style(Style::default().bg(theme::EDITOR_BG))
             .block(Block::default().padding(Padding::horizontal(BAND_PADDING)));
@@ -186,8 +223,15 @@ mod tests {
         }
     }
 
+    fn prompt(request: &PermissionRequest) -> PermissionPrompt {
+        let mut prompt = PermissionPrompt::new();
+        prompt.show(request.clone());
+        prompt
+    }
+
     fn band(request: &PermissionRequest, width: u16, max_rows: u16) -> Vec<String> {
-        band_lines(request, width, max_rows)
+        prompt(request)
+            .lines(width, max_rows)
             .iter()
             .map(Line::to_string)
             .collect()
@@ -266,6 +310,42 @@ mod tests {
         assert!(band[5].contains("Stop[0]"));
     }
 
+    /// Regression: 80x11 cut off "Stop" and 80x10 every option.
+    #[test]
+    fn a_very_short_terminal_drops_the_heading_before_the_options() {
+        let command = (1..=9).map(|n| format!("step{n}")).collect::<Vec<_>>();
+        let long = request(Some("a title"), &command.join("\n"));
+        // At 80 columns the options take two rows.
+        for (max_rows, expected) in [
+            (
+                5,
+                vec![
+                    "Permission required: a title",
+                    "$ step1",
+                    "… 8 more lines, Ctrl+O shows all",
+                ],
+            ),
+            (4, vec!["$ step1", "… 8 more lines, Ctrl+O shows all"]),
+            (3, vec!["… 9 more lines, Ctrl+O shows all"]),
+        ] {
+            let band = band(&long, 80, max_rows);
+            assert_eq!(band.len(), usize::from(max_rows));
+            assert_eq!(band[..band.len() - 2], expected);
+            assert!(band.last().unwrap().ends_with("Stop[0]"), "{band:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_request_or_width_is_wrapped_again() {
+        let mut prompt = prompt(&request(None, "first command"));
+        let shown = |prompt: &PermissionPrompt, width| prompt.lines(width, PLENTY)[2].to_string();
+        assert_eq!(shown(&prompt, 100), "$ first command");
+        assert_eq!(shown(&prompt, 16), "$ first ");
+
+        prompt.show(request(None, "second command"));
+        assert_eq!(shown(&prompt, 16), "$ second");
+    }
+
     /// The band is measured before it is drawn into the rows it asked for.
     #[test]
     fn drawing_in_the_measured_rows_gives_the_same_band() {
@@ -273,10 +353,11 @@ mod tests {
             let command = vec!["step"; lines].join("\n");
             let request = request(Some("a title"), &command);
             for width in [24, 60, 100] {
-                for max_rows in 5..=20 {
-                    let measured = band_lines(&request, width, max_rows);
-                    let rows = u16::try_from(measured.len()).unwrap();
-                    assert_eq!(band_lines(&request, width, rows), measured);
+                for max_rows in 0..=20 {
+                    let prompt = prompt(&request);
+                    let measured = prompt.lines(width, max_rows);
+                    let rows = prompt.rows(width, max_rows);
+                    assert_eq!(prompt.lines(width, rows), measured);
                 }
             }
         }

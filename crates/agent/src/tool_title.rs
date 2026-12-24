@@ -5,6 +5,7 @@
 //! the way to the model, and [`split_title`] takes it out of the arguments on
 //! the way back, before the call is authorized or run.
 
+use crate::display::is_invisible;
 use llm::{ToolCall, ToolSpec};
 use serde_json::{Value, json};
 
@@ -52,11 +53,11 @@ pub fn split_title(call: &ToolCall) -> (Option<String>, ToolCall) {
 }
 
 /// Titles are model output shown in a terminal, so keep them to one line of
-/// printable text.
+/// visible text. One without a letter or digit says nothing about the call.
 fn clean_title(title: &str) -> Option<String> {
     let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let line: String = line.chars().filter(|c| !c.is_control()).collect();
-    (!line.is_empty()).then_some(line)
+    let line: String = line.chars().filter(|c| !is_invisible(*c)).collect();
+    line.contains(char::is_alphanumeric).then_some(line)
 }
 
 #[cfg(test)]
@@ -176,5 +177,21 @@ mod tests {
         let (title, _) = split_title(&call(&arguments));
 
         assert_eq!(title.as_deref(), Some("reading the [31mlogs"));
+
+        // Invisible and text-reordering characters.
+        let arguments = json!({"call_title": "\u{202e}reading\u{200b} logs\u{feff}"}).to_string();
+        let (title, _) = split_title(&call(&arguments));
+        assert_eq!(title.as_deref(), Some("reading logs"));
+    }
+
+    #[test]
+    fn a_title_with_nothing_to_read_counts_as_missing() {
+        for title in ["\u{200b}", "\u{200d}", "...", "\u{1b}"] {
+            let arguments = json!({"call_title": title}).to_string();
+            assert_eq!(split_title(&call(&arguments)).0, None, "{title:?}");
+        }
+        let arguments = json!({"call_title": "検査中"}).to_string();
+        let (title, _) = split_title(&call(&arguments));
+        assert_eq!(title.as_deref(), Some("検査中"));
     }
 }

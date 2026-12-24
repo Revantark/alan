@@ -54,8 +54,9 @@ Allow once[1]  Allow session[2]  ...
 
 - A **run** is one or more tool calls with nothing between them. Any other entry
   ends it: reasoning, a response, a user prompt, an info message or an error.
-- Reasoning is displayed exactly as it is today. Reasoning that is only
-  whitespace does not split a run, because there is nothing to read.
+- Reasoning is displayed exactly as it is today. Reasoning or text that is only
+  whitespace does not split a run, because there is nothing to read. Several
+  models send a bare newline before each tool call.
 - A finished run of one tool keeps its sentence. A finished run of two or more
   becomes "Ran X tools".
 - A run is live only while the agent is busy and nothing has ended the run.
@@ -63,12 +64,14 @@ Allow once[1]  Allow session[2]  ...
   failure in the middle is visible in the opened steps.
 - Every call counts towards X, including failed ones.
 - With no title, the sentence falls back to the command or path, such as
-  `$ docker --version`. This covers old sessions and models that skip the field.
+  `$ docker --version` or `read: src/main.rs`. This covers old sessions and models that skip the field.
 - Titles are cut to one line at the display width. Whitespace is collapsed and
   control characters are removed, because the text comes from the model.
 - The permission prompt shows up to six wrapped lines of the command and says
   when there are more. Ctrl+O works while the prompt is open, so the full command
-  can always be read before approving.
+  can always be read before approving. A write shows its content and an edit its
+  change. Characters a terminal would drop are spelled out, so what is shown is
+  what runs. On a very short terminal the heading goes before the options do.
 
 ## Approaches considered
 
@@ -105,9 +108,9 @@ frontend can reuse it.
 **`alan/views`.** The transcript draws runs and holds the open/closed flag. A new
 `AlanAction` carries Ctrl+O. The permission prompt draws the title and the command.
 
-## Three existing problems this has to fix
+## Existing problems this has to fix
 
-All three were seen in the running app.
+The first three were seen in the running app.
 
 1. **The permission prompt shows only the tool name** (`command: bash`). The
    command is visible only in the block this change hides.
@@ -116,6 +119,10 @@ All three were seen in the running app.
    "Ran X tools" in the wrong place.
 3. **The permission options are cut off below 91 columns.** At 60 columns
    the deny and stop keys are not visible. The options line has to wrap.
+
+A fourth was found while building: a call could stay marked as running when its
+run ended in an error, or when a server reused call ids. It would have shown a
+spinner that never stops.
 
 ## Efficiency
 
@@ -178,6 +185,8 @@ checked too. This was tried on Alan as it is today, and it works.
 | 17 | 200 tool calls in one turn | stays responsive |
 | 18 | Server error in the middle of a run | line settles, error shown below |
 | 19 | `alan -p` | prints only the final answer, as today |
+| 20 | Bare newlines between tools, reused call ids | one run, no spinner left behind |
+| 21 | Commands with wide emoji, tabs or file content in the prompt | all of it can be read |
 
 The server also records every request, to confirm that the model receives
 `call_title` on each function tool and that history is sent back unchanged.

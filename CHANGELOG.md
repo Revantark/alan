@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Ctrl+O` lists the tool calls with their commands and output, and closes them again.
+
+### Changed
+
+- Tool calls no longer fill the chat with blocks. One line says what the current call is for, and becomes "Ran X tools" when the agent moves on; a single call keeps its sentence. The model writes the sentence through a `call_title` argument that the `agent` crate adds to every function tool and removes before the call is authorized or run.
+- `AgentEvent::ToolCallStarted` carries the `title`, and `ToolPermissionManager::authorize` receives it next to the call.
+
+### Fixed
+
+- The permission prompt shows the command it asks about instead of only the tool name, including the content of a write and the change of an edit. Characters the terminal would drop are spelled out. Its options wrap instead of running off terminals narrower than 91 columns.
+- Text with emoji that are drawn wider than their characters add up to no longer runs off the edge of the chat.
+- Resumed sessions show the assistant's text before the tool calls that followed it, as in the live session.
+- A tool call no longer stays marked as running when its run ends in an error, or when a server reuses tool call ids.
+
 ## 0.1.10 - 2026-11-01
 
 ### Added

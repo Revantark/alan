@@ -111,10 +111,26 @@ fn step(entry: &Entry) -> Option<ToolStep<'_>> {
     })
 }
 
-/// A call as text a person can check before allowing it. Arguments that do not
-/// have the expected shape are shown as they are, never left out.
+/// A call as text a person can check before allowing it, so nothing is left
+/// out: arguments that do not have the expected shape are shown as they are,
+/// and characters a terminal would drop are spelled out.
 pub fn describe_call(name: &str, arguments: &str) -> String {
-    describe_known_call(name, arguments).unwrap_or_else(|| format!("{name}: {arguments}"))
+    let call =
+        describe_known_call(name, arguments).unwrap_or_else(|| format!("{name}: {arguments}"));
+    spell_out_invisible(&call)
+}
+
+fn spell_out_invisible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push(c),
+            '\t' => out.push_str("    "),
+            c if agent::is_invisible(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn describe_known_call(name: &str, arguments: &str) -> Option<String> {
@@ -123,7 +139,12 @@ fn describe_known_call(name: &str, arguments: &str) -> Option<String> {
 
     match name {
         "bash" => Some(format!("$ {}", text("command")?)),
-        "read" | "write" => Some(format!("{name}: {}", text("path")?)),
+        "read" => Some(format!("read: {}", text("path")?)),
+        "write" => {
+            let mut lines = vec![format!("write: {}", text("path")?)];
+            lines.extend(text("content")?.lines().map(|line| format!("+ {line}")));
+            Some(lines.join("\n"))
+        }
         "edit" => {
             let mut lines = vec![format!("edit: {}", text("path")?)];
             lines.extend(text("old_text")?.lines().map(|line| format!("- {line}")));
@@ -250,7 +271,6 @@ mod tests {
 
         let path = json!({"path": "src/main.rs", "content": "x"}).to_string();
         assert_eq!(describe_call("read", &path), "read: src/main.rs");
-        assert_eq!(describe_call("write", &path), "write: src/main.rs");
 
         let query = json!({"query": "rust"}).to_string();
         assert_eq!(
@@ -259,8 +279,32 @@ mod tests {
         );
     }
 
-    /// An edit is approved from this text, so it names the file first and then
-    /// shows the change.
+    /// Writes and edits are approved from this text, so they name the file first
+    /// and then show everything that will end up in it.
+    #[test]
+    fn a_write_shows_the_file_and_its_content() {
+        let write = json!({"path": "~/.zshrc", "content": "one\n\ntwo\n"});
+
+        assert_eq!(
+            describe_call("write", &write.to_string()),
+            "write: ~/.zshrc\n+ one\n+ \n+ two"
+        );
+    }
+
+    /// The terminal would drop these characters, and what is shown would not
+    /// be what runs.
+    #[test]
+    fn invisible_characters_are_shown() {
+        let bash = |command: &str| describe_call("bash", &json!({"command": command}).to_string());
+
+        assert_eq!(bash("rm\t-rf\t/tmp/x"), "$ rm    -rf    /tmp/x");
+        assert_eq!(bash("echo a\rb"), "$ echo a\\u{d}b");
+        assert_eq!(bash("echo \u{1b}[8mhidden"), "$ echo \\u{1b}[8mhidden");
+        assert_eq!(bash("echo \u{202e}fdp.exe"), "$ echo \\u{202e}fdp.exe");
+        assert_eq!(bash("ls\u{200b} -a\npwd"), "$ ls\\u{200b} -a\npwd");
+        assert_eq!(bash("echo é 界 👩\u{200d}👧"), "$ echo é 界 👩\u{200d}👧");
+    }
+
     #[test]
     fn an_edit_shows_the_file_and_the_change() {
         let edit = json!({"path": "a.rs", "old_text": "one\ntwo", "new_text": "three"});
