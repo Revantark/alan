@@ -34,6 +34,8 @@ pub enum SlashCommand {
     ToolStrict,
     Profile,
     Provider,
+    // Models subagents may use.
+    Subagents,
     Quit,
 }
 
@@ -88,6 +90,7 @@ impl SlashCommand {
                 | Self::Rename
                 | Self::Profile
                 | Self::Provider
+                | Self::Subagents
         )
     }
 
@@ -113,6 +116,7 @@ impl SlashCommand {
             Self::ToolStrict => "allow only exact commands already approved",
             Self::Profile => "save and switch named model profiles",
             Self::Provider => "add, edit or remove your own Chat Completions or Responses server",
+            Self::Subagents => "list the models subagents may use; add or remove your own",
             Self::Quit => "abort and quit",
         }
     }

@@ -24,7 +24,7 @@ use crate::core::store::JsonStore;
 const SETTINGS_KEY: &str = "settings";
 use anyhow::Context as _;
 use llm::ReasoningEffort;
-use providers::OpenRouterOptions;
+use providers::{OpenRouterOptions, ProviderId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -50,6 +50,9 @@ pub struct Settings {
     /// settings changes; profile definitions are stored separately.
     #[serde(default)]
     pub active_profile: Option<String>,
+    /// Models the user added for subagents, by provider id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subagent_models: BTreeMap<String, Vec<String>>,
 }
 
 /// A patch type used to update only selected fields of Settings without replacing
@@ -150,6 +153,27 @@ impl Settings {
         self.provider_orders.get(model).cloned().unwrap_or_default()
     }
 
+    /// The models the user added for subagents at `provider`.
+    pub fn added_subagent_models(&self, provider: &ProviderId) -> &[String] {
+        self.subagent_models
+            .get(&provider.0)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn add_subagent_model(&mut self, provider: &ProviderId, model: &str) {
+        let models = self.subagent_models.entry(provider.0.clone()).or_default();
+        if !models.iter().any(|id| id == model) {
+            models.push(model.to_owned());
+        }
+    }
+
+    pub fn remove_subagent_model(&mut self, provider: &ProviderId, model: &str) {
+        if let Some(models) = self.subagent_models.get_mut(&provider.0) {
+            models.retain(|id| id != model);
+        }
+        self.subagent_models.retain(|_, models| !models.is_empty());
+    }
+
     /// Provider-specific request options for `model`, keyed by provider.
     /// Only OpenRouter exposes settings today; the order is routed to its
     /// codec via request extensions.
@@ -242,6 +266,23 @@ mod tests {
         .unwrap();
         assert_eq!(settings.model.as_deref(), Some("test-model"));
         assert_eq!(settings.active_profile, None);
+    }
+
+    #[test]
+    fn subagent_models_are_kept_per_provider() {
+        let (one, two) = (ProviderId::new("one"), ProviderId::new("two"));
+        let mut settings = Settings::default();
+        settings.add_subagent_model(&one, "a");
+        settings.add_subagent_model(&one, "a");
+        settings.add_subagent_model(&two, "b");
+        assert_eq!(settings.added_subagent_models(&one), ["a"]);
+
+        let saved = serde_json::to_value(&settings).unwrap();
+        let mut settings: Settings = serde_json::from_value(saved).unwrap();
+        settings.remove_subagent_model(&one, "a");
+
+        assert!(settings.added_subagent_models(&one).is_empty());
+        assert_eq!(settings.added_subagent_models(&two), ["b"]);
     }
 
     #[test]

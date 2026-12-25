@@ -1,4 +1,4 @@
-use crate::AgentError;
+use crate::{AgentError, SubagentReport};
 use llm::{LlmResponse, Usage};
 use tokio::sync::{
     mpsc::{self, Receiver, Sender},
@@ -78,10 +78,19 @@ pub enum AgentEvent {
         id: String,
         error: String,
     },
+    /// The agent has nothing left to do itself, but subagents are still working.
+    WaitingForSubagents,
+    /// A subagent reported back, and the agent is about to read it.
+    SubagentReported(SubagentReport),
     Finished {
         usage: Usage,
         response: Box<LlmResponse>,
     },
+}
+
+/// Resolves once the prompt is cancelled, or nobody is left to read its events.
+pub(super) async fn cancelled(cancellation: &mut watch::Receiver<bool>) {
+    let _ = cancellation.wait_for(|cancelled| *cancelled).await;
 }
 
 /// Emit a display-level event, aborting if the consumer channel is closed

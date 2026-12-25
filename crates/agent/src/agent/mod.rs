@@ -10,11 +10,14 @@ mod tool_loop;
 #[cfg(test)]
 mod tests;
 
-pub use permissions::{AllowAllPermissionManager, Permission, ToolPermissionManager};
+pub use permissions::{
+    AllowAllPermissionManager, Permission, ToolAuthorization, ToolPermissionManager,
+};
 
 use crate::context::AgentContext;
 use crate::session::{Session, SessionManager};
-use crate::{AgentError, AgentMessage, Skill};
+use crate::subagent::Subagents;
+use crate::{AgentError, AgentMessage, Skill, SubagentStatus};
 use llm::{ReasoningEffort, Usage};
 use providers::{Model, ModelInfo, ModelOptions};
 use std::path::PathBuf;
@@ -22,7 +25,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 pub use builder::AgentBuilder;
 pub use event::{AgentEvent, AgentStream};
@@ -73,6 +76,12 @@ pub struct PendingSteer {
     pub skills: Vec<Skill>,
 }
 
+/// What makes an agent a subagent.
+pub(crate) struct SubagentIdentity {
+    pub name: String,
+    pub main_session: String,
+}
+
 pub struct Agent {
     pub(super) model: Mutex<Model>,
     pub(super) context: Mutex<AgentContext>,
@@ -89,7 +98,8 @@ pub struct Agent {
     /// Working directory reported in the conversation's first message.
     pub(super) working_directory: Option<PathBuf>,
     pub(super) model_info: Mutex<ModelInfo>,
-    steering: std::sync::Mutex<Option<PendingSteer>>,
+    /// Watched, so that a run waiting for subagents notices a new message.
+    steering: watch::Sender<Option<PendingSteer>>,
     /// Reasoning effort configured on the bound model, cached as an atomic so
     /// the status line can read it synchronously from the UI thread without
     /// contending with the model mutex. 0 means `None`; otherwise the variant
@@ -98,6 +108,10 @@ pub struct Agent {
     reasoning: AtomicU8,
     /// ToolCall Permission manager for the current agent
     pm: Arc<dyn ToolPermissionManager>,
+    /// The subagents of this agent, if it may start any.
+    pub(super) subagents: Option<Arc<Subagents>>,
+    /// Set when this agent is a subagent itself.
+    pub(super) identity: Option<SubagentIdentity>,
 }
 
 impl Agent {
@@ -112,6 +126,8 @@ impl Agent {
             resumed_session: None,
             working_directory: None,
             permissions: None,
+            subagents: None,
+            identity: None,
         }
     }
 
@@ -150,16 +166,37 @@ impl Agent {
 
     /// Queue `text` as a steering message for the in-flight run.
     pub fn steer(&self, text: String, skills: Vec<Skill>) {
-        *self.steering.lock().expect("steering lock") = Some(PendingSteer { text, skills });
+        if text.trim().is_empty() {
+            return;
+        }
+        self.steering
+            .send_replace(Some(PendingSteer { text, skills }));
     }
 
     /// Take the pending steering message, if any.
     pub fn take_pending_steer(&self) -> Option<PendingSteer> {
-        self.steering
-            .lock()
-            .expect("steering lock")
-            .take()
-            .filter(|steer| !steer.text.trim().is_empty())
+        self.steering.send_replace(None)
+    }
+
+    /// Resolves once a steering message is waiting to be taken.
+    pub(super) async fn steered(&self) {
+        // Only fails once the sender is gone, and `self` holds it.
+        let _ = self.steering.subscribe().wait_for(Option::is_some).await;
+    }
+
+    /// The subagents at work right now. Sync, so a frontend can call it while
+    /// drawing.
+    pub fn running_subagents(&self) -> Vec<SubagentStatus> {
+        self.subagents
+            .as_ref()
+            .map_or_else(Vec::new, |subagents| subagents.running())
+    }
+
+    /// Subagents belong to the conversation they were started in.
+    async fn forget_subagents(&self) {
+        if let Some(subagents) = &self.subagents {
+            subagents.clear().await;
+        }
     }
 
     /// Reset to a brand-new, empty session in place.
@@ -203,6 +240,7 @@ impl Agent {
 
     /// Fresh id, no active session, empty conversation and usage.
     async fn clear_conversation(&self) {
+        self.forget_subagents().await;
         *self.session_id.lock().await = uuid::Uuid::new_v4().to_string();
         *self.active_session.lock().await = None;
         let mut context = self.context.lock().await;
@@ -236,6 +274,7 @@ impl Agent {
         let forked = manager.fork(&source, &messages, up_to).await?;
 
         // Swap the agent's identity and in-memory conversation to the fork.
+        self.forget_subagents().await;
         *self.session_id.lock().await = forked.id.clone();
         let mut context = self.context.lock().await;
         context.messages = messages[..up_to].to_vec();

@@ -43,9 +43,23 @@ impl SessionManager {
         thinking_level: ReasoningEffort,
         parent: Option<String>,
     ) -> Result<Session, SessionError> {
+        self.create_named(pwd, provider, model, thinking_level, parent, None)
+            .await
+    }
+
+    /// Like [`create`](Self::create), with a name from the start.
+    pub(crate) async fn create_named(
+        &self,
+        pwd: impl Into<PathBuf>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        thinking_level: ReasoningEffort,
+        parent: Option<String>,
+        name: Option<String>,
+    ) -> Result<Session, SessionError> {
         let pwd = normalize(pwd.into())?;
         let key = pwd_key(&pwd);
-        let session = Session::new(pwd, provider, model, thinking_level, parent, None);
+        let session = Session::new(pwd, provider, model, thinking_level, parent, name);
         validate_session_id(&session.id)?;
         let path = self.file_path(&key, &session.id);
         // `file_path` always builds `root/key/name.jsonl`, so parent is

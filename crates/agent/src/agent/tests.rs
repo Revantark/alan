@@ -772,7 +772,8 @@ struct RecordingPermissionManager {
 
 #[async_trait]
 impl ToolPermissionManager for RecordingPermissionManager {
-    async fn authorize(&self, call: &llm::ToolCall, title: Option<&str>) -> Permission {
+    async fn authorize(&self, request: ToolAuthorization<'_>) -> Permission {
+        let ToolAuthorization { call, title, .. } = request;
         self.titles.lock().unwrap().push(title.map(str::to_owned));
         self.seen
             .lock()

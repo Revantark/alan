@@ -6,8 +6,6 @@ use tools::ToolError;
 pub enum AgentError {
     #[error(transparent)]
     Model(#[from] ModelError),
-    #[error("tool not found: {0}")]
-    ToolNotFound(String),
     #[error("maximum tool rounds exceeded")]
     MaxToolRounds,
     #[error("agent request aborted")]

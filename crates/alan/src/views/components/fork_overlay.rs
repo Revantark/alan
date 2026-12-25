@@ -52,6 +52,7 @@ fn label_for(message: &AgentMessage, index: usize) -> String {
         AgentMessage::User { text, .. } => text.as_str(),
         AgentMessage::Assistant(_) => "",
         AgentMessage::ToolResult { content, .. } => content.as_str(),
+        AgentMessage::SubagentReport(report) => report.name.as_str(),
     };
 
     let line = text.lines().next().unwrap_or("").trim();

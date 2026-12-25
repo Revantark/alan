@@ -6,6 +6,13 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long to wait for another process, which holds the lock only while it
+/// reads or writes the file.
+const LOCK_PATIENCE: Duration = Duration::from_secs(2);
+
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A flat JSON object persisted at `path`.
 #[derive(Debug)]
@@ -27,14 +34,14 @@ impl JsonStore {
 
     /// Read the value stored under `key`, if any.
     pub async fn get(&self, key: &str) -> Result<Option<Value>> {
-        let _lock = self.acquire_lock()?;
+        let _lock = self.acquire_lock().await?;
         let values = self.read().await?;
         Ok(values.get(key).cloned())
     }
 
     /// Store `value` under `key`, merging into the on-disk object.
     pub async fn set(&self, key: impl Into<String>, value: impl Into<Value>) -> Result<()> {
-        let _lock = self.acquire_lock()?;
+        let _lock = self.acquire_lock().await?;
         let mut values = self.read().await?;
         values.insert(key.into(), value.into());
         self.write(&values).await
@@ -50,7 +57,7 @@ impl JsonStore {
         key: &str,
         update: impl FnOnce(Option<Value>) -> Result<(Option<Value>, R)>,
     ) -> Result<R> {
-        let _lock = self.acquire_lock()?;
+        let _lock = self.acquire_lock().await?;
         let mut values = self.read().await?;
         let previous = values.get(key).cloned();
 
@@ -75,7 +82,7 @@ impl JsonStore {
     ///
     /// Returns `true` when the key existed. Writes only when something changed.
     pub async fn remove(&self, key: &str) -> Result<bool> {
-        let _lock = self.acquire_lock()?;
+        let _lock = self.acquire_lock().await?;
         let mut values = self.read().await?;
         if values.remove(key).is_some() {
             self.write(&values).await?;
@@ -86,7 +93,7 @@ impl JsonStore {
 
     /// Whether `key` is present.
     pub async fn contains(&self, key: &str) -> Result<bool> {
-        let _lock = self.acquire_lock()?;
+        let _lock = self.acquire_lock().await?;
         let values = self.read().await?;
         Ok(values.contains_key(key))
     }
@@ -96,7 +103,7 @@ impl JsonStore {
     /// A sidecar `<path>.lock` file is locked with `fs2` so concurrent
     /// processes serialise their read-modify-write cycles. The sidecar is
     /// created on demand; the backing file itself is never created by locking.
-    fn acquire_lock(&self) -> Result<std::fs::File> {
+    async fn acquire_lock(&self) -> Result<std::fs::File> {
         let mut lock_path = self.path.clone().into_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
@@ -110,21 +117,26 @@ impl JsonStore {
             .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|source| {
+
+        let mut waited = Duration::ZERO;
+        while let Err(source) = fs2::FileExt::try_lock_exclusive(&file) {
             let contended = source.kind() == std::io::ErrorKind::WouldBlock
                 || source.raw_os_error() == fs2::lock_contended_error().raw_os_error();
-            if contended {
-                anyhow::anyhow!(
-                    "json store {} is locked by another process",
-                    self.path.display()
-                )
-            } else {
-                anyhow::anyhow!(
+            if !contended {
+                anyhow::bail!(
                     "failed to lock json store {}: {source}",
                     self.path.display()
-                )
+                );
             }
-        })?;
+            if waited >= LOCK_PATIENCE {
+                anyhow::bail!(
+                    "json store {} is locked by another process",
+                    self.path.display()
+                );
+            }
+            tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+            waited += LOCK_RETRY_INTERVAL;
+        }
         Ok(file)
     }
 
@@ -295,6 +307,35 @@ mod tests {
         assert_eq!(seen, None);
         assert!(!path.exists(), "a no-op remove must not create the file");
 
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    /// Regression: two Alans started at the same moment, and one of them quit
+    /// with "locked by another process".
+    #[tokio::test]
+    async fn a_store_that_is_in_use_for_a_moment_is_waited_for() {
+        let path = temp_path("contended");
+        let store = JsonStore::new(&path);
+        let other = store.acquire_lock().await.unwrap();
+
+        let (value, ()) = tokio::join!(store.get("model"), async {
+            tokio::time::sleep(LOCK_RETRY_INTERVAL * 3).await;
+            drop(other);
+        });
+
+        assert_eq!(value.unwrap(), None);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_stays_locked_is_an_error() {
+        let path = temp_path("locked");
+        let store = JsonStore::new(&path);
+        let _other = store.acquire_lock().await.unwrap();
+
+        let error = store.get("model").await.unwrap_err();
+
+        assert!(error.to_string().contains("locked by another process"));
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
     }
 

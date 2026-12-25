@@ -1,4 +1,5 @@
 use crate::session::{Session, SessionError, SessionManager};
+use crate::subagent::{SubagentCatalog, Subagents};
 use crate::{
     AgentError, AgentTool, agent::permissions::AllowAllPermissionManager, context::AgentContext,
 };
@@ -11,9 +12,9 @@ use std::{
         atomic::{AtomicBool, AtomicU8},
     },
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
-use super::{Agent, Mode, ToolPermissionManager, reasoning_to_u8};
+use super::{Agent, Mode, SubagentIdentity, ToolPermissionManager, reasoning_to_u8};
 
 const DEFAULT_SYSTEM_PROMPT: &str = r#"You are Alan, a reliable, pragmatic coding agent running in the user's project in a terminal.
 
@@ -75,6 +76,8 @@ pub struct AgentBuilder {
     pub(super) resumed_session: Option<Session>,
     pub(super) working_directory: Option<PathBuf>,
     pub(super) permissions: Option<Arc<dyn ToolPermissionManager>>,
+    pub(super) subagents: Option<Arc<Subagents>>,
+    pub(super) identity: Option<SubagentIdentity>,
 }
 
 impl AgentBuilder {
@@ -133,6 +136,34 @@ impl AgentBuilder {
         self
     }
 
+    /// Let the agent start subagents on its own model or one from `catalog`.
+    /// Their conversations are saved through `sessions`.
+    pub fn with_subagents(
+        mut self,
+        catalog: Arc<dyn SubagentCatalog>,
+        sessions: Arc<SessionManager>,
+    ) -> Self {
+        self.subagents = Some(Arc::new(Subagents::new(catalog, sessions)));
+        self
+    }
+
+    /// Make this the subagent `name` of the agent whose session is
+    /// `main_session`.
+    pub(crate) fn subagent_of(mut self, main_session: &str, name: &str) -> Self {
+        self.identity = Some(SubagentIdentity {
+            name: name.to_owned(),
+            main_session: main_session.to_owned(),
+        });
+        self
+    }
+
+    /// Like [`with_directory`](Self::with_directory), taken over from another
+    /// agent that may have none.
+    pub(crate) fn working_directory(mut self, directory: Option<PathBuf>) -> Self {
+        self.working_directory = directory;
+        self
+    }
+
     pub fn build(self) -> Result<Agent, AgentError> {
         let mut session_id = uuid::Uuid::new_v4().to_string();
         let mut messages = Vec::new();
@@ -173,7 +204,7 @@ impl AgentBuilder {
             model: Mutex::new(self.model),
             context: Mutex::new(context),
             mode: AtomicU8::new(Mode::Normal.as_u8()),
-            steering: std::sync::Mutex::new(None),
+            steering: watch::Sender::new(None),
             review_intro_pending: AtomicBool::new(false),
             plan_intro_pending: AtomicBool::new(false),
             max_tool_rounds: self.max_tool_rounds,
@@ -184,6 +215,8 @@ impl AgentBuilder {
             model_info: Mutex::new(info),
             reasoning: AtomicU8::new(reasoning_to_u8(reasoning)),
             pm: permissions,
+            subagents: self.subagents,
+            identity: self.identity,
         })
     }
 }

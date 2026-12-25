@@ -14,6 +14,7 @@ use crate::core::settings::patch_from_profile;
 use crate::core::settings::{
     DEFAULT_MODEL, DEFAULT_PROVIDER, PatchSettings, Settings, SettingsStore,
 };
+use crate::core::subagents::SubagentModels;
 use crate::core::tool_selection::select_tools;
 use crate::core::update::current_version;
 use crate::core::{ChatController, SlashCommand};
@@ -91,11 +92,21 @@ async fn main() -> anyhow::Result<()> {
         settings.web_search == Some(true),
     );
 
+    let builder = Agent::builder(model)
+        .with_model_tools(model_tools)
+        .with_subagents(
+            Arc::new(SubagentModels::new(
+                Arc::clone(&registry),
+                SettingsStore::new(settings_path()?),
+            )),
+            Arc::new(SessionManager::new(subagents_path()?)),
+        );
+
     let current_dir = std::env::current_dir()?;
 
     if let Some(prompt) = parse_prompt_flag()? {
         let agent = Arc::new(build_agent(
-            Agent::builder(model).with_model_tools(model_tools),
+            builder,
             current_dir,
             session_manager,
             resumed_session,
@@ -124,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
     let was_resumed = resumed_session.is_some();
 
     let agent = build_agent(
-        Agent::builder(model).with_model_tools(model_tools),
+        builder,
         current_dir,
         session_manager,
         resumed_session,
@@ -397,6 +408,11 @@ fn auth_path() -> anyhow::Result<PathBuf> {
 
 fn sessions_path() -> anyhow::Result<PathBuf> {
     Ok(core::paths::alan_data_dir()?.join("sessions"))
+}
+
+/// Apart from the sessions, so that `--continue` never opens a subagent's.
+fn subagents_path() -> anyhow::Result<PathBuf> {
+    Ok(core::paths::alan_data_dir()?.join("subagents"))
 }
 
 fn configured_session_id() -> anyhow::Result<Option<String>> {

@@ -2,7 +2,7 @@
 
 use super::action::ImageAttachment;
 
-use agent::{Agent, AgentEvent, AgentMessage, AgentStream};
+use agent::{Agent, AgentEvent, AgentMessage, AgentStream, SubagentReport, SubagentStatus};
 use llm::{ReasoningEffort, StopReason, Usage};
 use providers::{AuthError, ModelError};
 use std::sync::Arc;
@@ -12,6 +12,10 @@ use std::sync::Arc;
 pub enum Activity {
     /// Streaming a response.
     Thinking,
+
+    /// The agent has nothing left to do until one of this many subagents
+    /// reports, or the user writes something.
+    WaitingForSubagents(usize),
 
     /// A blocking, non-agent operation is in flight (for example
     /// `/summarize-new`); the string is the label shown in the status line.
@@ -36,6 +40,8 @@ pub enum Entry {
         output: String,
         status: ToolStatus,
     },
+    /// What a subagent told the main agent.
+    SubagentReport(SubagentReport),
     Error(String),
 }
 
@@ -68,6 +74,8 @@ pub struct ChatController {
     agent: Arc<Agent>,
     entries: Vec<Entry>,
     busy: bool,
+    /// The run goes on, but only subagents are working.
+    waiting: bool,
     /// Blocking operation label in flight, e.g. `Some("summarizing")` during
     /// `/summarize-new`. While set, input is blocked and the status line shows
     /// the label in place of the idle indicator.
@@ -93,6 +101,7 @@ impl ChatController {
             agent: Arc::new(agent),
             entries: Vec::new(),
             busy: false,
+            waiting: false,
             loading: None,
             steering: None,
             revision: 0,
@@ -178,6 +187,9 @@ impl ChatController {
                         *output = agent::tail_lines(&content, agent::TOOL_OUTPUT_TAIL_LINES);
                     }
                 }
+                agent::AgentMessage::SubagentReport(report) => {
+                    self.entries.push(Entry::SubagentReport(report));
+                }
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -193,6 +205,23 @@ impl ChatController {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// The subagents at work right now.
+    pub fn running_subagents(&self) -> Vec<SubagentStatus> {
+        self.agent.running_subagents()
+    }
+
+    /// What the prompt is doing while `subagents` of them are at work.
+    pub fn activity(&self, subagents: usize) -> Activity {
+        match &self.loading {
+            _ if self.busy && self.waiting && subagents > 0 => {
+                Activity::WaitingForSubagents(subagents)
+            }
+            _ if self.busy => Activity::Thinking,
+            Some(label) => Activity::Loading(label.clone()),
+            None => Activity::Idle,
+        }
     }
 
     /// The blocking-operation label, if one is in flight.
@@ -336,6 +365,7 @@ impl ChatController {
         match self.agent.ask(builder) {
             Ok(stream) => {
                 self.busy = true;
+                self.waiting = false;
                 Some(stream)
             }
             Err(error) => {
@@ -353,8 +383,17 @@ impl ChatController {
     /// and status. `Finished` and error events clear the busy state.
     pub fn apply_event(&mut self, result: Result<AgentEvent, agent::AgentError>) {
         let mut changed = false;
+        // The cost of a subagent can come in while the agent still waits.
+        if !matches!(result, Ok(AgentEvent::Usage { .. })) {
+            self.waiting = matches!(result, Ok(AgentEvent::WaitingForSubagents));
+        }
         match result {
             Ok(event) => match event {
+                AgentEvent::WaitingForSubagents => {}
+                AgentEvent::SubagentReported(report) => {
+                    self.entries.push(Entry::SubagentReport(report));
+                    changed = true;
+                }
                 AgentEvent::TextDelta(text) => {
                     changed |= Self::append_delta(&mut self.entries, &text);
                 }
@@ -752,7 +791,7 @@ mod tests {
         let mut failed = make_controller("m");
         failed.busy = true;
         failed.apply_event(Ok(tool_started("call-1", None)));
-        failed.apply_event(Err(agent::AgentError::ToolNotFound("bash".into())));
+        failed.apply_event(Err(agent::AgentError::MaxToolRounds));
         assert!(settled(&failed), "{:?}", failed.entries());
 
         let mut dropped = make_controller("m");
@@ -798,6 +837,61 @@ mod tests {
             output: String::new(),
         }));
 
+        assert_eq!(restored.entries(), live.entries());
+    }
+
+    fn report(text: &str) -> SubagentReport {
+        SubagentReport {
+            name: "scout".into(),
+            outcome: agent::SubagentOutcome::Finished,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn the_agent_waits_until_a_report_or_a_message_arrives() {
+        let steered = AgentEvent::SteerConsumed { text: "hi".into() };
+        for wakes in [AgentEvent::SubagentReported(report("done")), steered] {
+            let mut controller = make_controller("m");
+            controller.busy = true;
+            assert_eq!(controller.activity(2), Activity::Thinking);
+
+            controller.apply_event(Ok(AgentEvent::WaitingForSubagents));
+            assert_eq!(controller.activity(2), Activity::WaitingForSubagents(2));
+            let usage = Usage::default();
+            controller.apply_event(Ok(AgentEvent::Usage { usage }));
+            assert_eq!(controller.activity(1), Activity::WaitingForSubagents(1));
+
+            controller.apply_event(Ok(wakes));
+            assert_eq!(controller.activity(1), Activity::Thinking);
+        }
+    }
+
+    #[test]
+    fn a_stopped_run_does_not_wait_any_more() {
+        let mut controller = make_controller("m");
+        controller.busy = true;
+        controller.apply_event(Ok(AgentEvent::WaitingForSubagents));
+
+        controller.finish_stream();
+
+        assert_eq!(controller.activity(1), Activity::Idle);
+    }
+
+    #[test]
+    fn a_restored_report_reads_like_the_live_one() {
+        let mut live = make_controller("m");
+        live.apply_event(Ok(AgentEvent::SubagentReported(report("done"))));
+
+        let mut restored = make_controller("m");
+        restored.apply_restored(
+            vec![AgentMessage::SubagentReport(report("done"))],
+            Usage::default(),
+            "m".into(),
+            None,
+        );
+
+        assert_eq!(live.entries(), [Entry::SubagentReport(report("done"))]);
         assert_eq!(restored.entries(), live.entries());
     }
 

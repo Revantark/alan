@@ -1,11 +1,11 @@
 //! Tool-permission gating for the interactive UI.
 
-use agent::{Permission, ToolPermissionManager};
+use agent::{Permission, ToolAuthorization, ToolPermissionManager, is_subagent_tool};
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use llm::{ToolCall, ToolKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -435,10 +435,21 @@ impl ToolPolicy {
     }
 }
 
+/// What happens to the requests that wait for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionEvent {
+    Requested(PermissionRequest),
+    /// This request no longer needs an answer: the agent was stopped, or an
+    /// answer to another request covered it.
+    Settled(u64),
+}
+
 /// A pending tool-authorization request shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRequest {
     pub id: u64,
+    /// The subagent that asks, or `None` for the main agent.
+    pub subagent: Option<String>,
     pub name: String,
     /// The model's own description of the call; the arguments are what runs.
     pub title: Option<String>,
@@ -454,29 +465,29 @@ enum Command {
         id: u64,
         decision: Answer,
     },
+    /// The agent stopped waiting.
+    Withdraw {
+        id: u64,
+    },
 }
 
 pub struct AlanPermissionManager {
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::UnboundedSender<Command>,
     policy: ToolPolicy,
     handler: PermissionHandler,
 }
 
 impl AlanPermissionManager {
     pub fn init(policy: ToolPolicy) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(16);
-        let (request_tx, _) = tokio::sync::broadcast::channel::<PermissionRequest>(16);
-        tokio::spawn(listen(
-            cmd_rx,
-            request_tx.clone(),
-            Arc::new(Mutex::new(HashMap::new())),
-            policy.clone(),
-        ));
+        // Every agent waits for one answer at a time, so neither can pile up.
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
+        let (event_tx, _) = broadcast::channel::<PermissionEvent>(64);
+        tokio::spawn(listen(cmd_rx, event_tx.clone(), policy.clone()));
         Self {
             tx: cmd_tx.clone(),
             policy,
             handler: PermissionHandler {
-                requests: request_tx,
+                events: event_tx,
                 commands: cmd_tx,
             },
         }
@@ -489,8 +500,14 @@ impl AlanPermissionManager {
 
 #[async_trait]
 impl ToolPermissionManager for AlanPermissionManager {
-    async fn authorize(&self, call: &ToolCall, title: Option<&str>) -> Permission {
-        if parse_kind(call) == ToolKind::Read {
+    async fn authorize(&self, request: ToolAuthorization<'_>) -> Permission {
+        let ToolAuthorization {
+            call,
+            title,
+            subagent,
+        } = request;
+        // Managing subagents touches nothing; their own calls all come by here.
+        if parse_kind(call) == ToolKind::Read || is_subagent_tool(&call.name) {
             return Permission::Allowed;
         }
 
@@ -501,42 +518,50 @@ impl ToolPermissionManager for AlanPermissionManager {
             Decision::Ask => {}
         }
 
+        let id = next_id();
         let request = PermissionRequest {
-            id: next_id(),
+            id,
+            subagent: subagent.map(str::to_owned),
             name: call.name.clone(),
             title: title.map(str::to_owned),
             arguments: call.arguments.clone(),
         };
 
-        let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(Command::Request {
-                request,
-                respond: tx,
-            })
-            .await
-            .is_err()
-        {
+        let (respond, answer) = oneshot::channel();
+        if self.tx.send(Command::Request { request, respond }).is_err() {
             return Permission::Denied;
         }
-        rx.await.unwrap_or(Permission::Denied)
+        let _withdraw = WithdrawOnDrop { id, tx: &self.tx };
+        answer.await.unwrap_or(Permission::Denied)
+    }
+}
+
+/// Takes a request back when the agent that waits for it is stopped. Once it is
+/// answered there is nothing left to take back.
+struct WithdrawOnDrop<'a> {
+    id: u64,
+    tx: &'a mpsc::UnboundedSender<Command>,
+}
+
+impl Drop for WithdrawOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Withdraw { id: self.id });
     }
 }
 
 #[derive(Clone)]
 pub struct PermissionHandler {
-    requests: tokio::sync::broadcast::Sender<PermissionRequest>,
-    commands: mpsc::Sender<Command>,
+    events: broadcast::Sender<PermissionEvent>,
+    commands: mpsc::UnboundedSender<Command>,
 }
 
 impl PermissionHandler {
-    /// Stream of pending permission requests.
-    pub fn subscribe(&self) -> impl Stream<Item = PermissionRequest> + Send + 'static {
-        futures_util::stream::unfold(self.requests.subscribe(), move |mut rx| async move {
+    /// Stream of permission requests, and of the ones that settle by themselves.
+    pub fn subscribe(&self) -> impl Stream<Item = PermissionEvent> + Send + 'static {
+        futures_util::stream::unfold(self.events.subscribe(), move |mut rx| async move {
             loop {
                 match rx.recv().await {
-                    Ok(request) => return Some((request, rx)),
+                    Ok(event) => return Some((event, rx)),
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(skipped, "permission request stream lagged");
                     }
@@ -547,51 +572,88 @@ impl PermissionHandler {
         .boxed()
     }
 
-    pub async fn respond(&self, id: u64, decision: Answer) {
-        if let Err(error) = self.commands.send(Command::Respond { id, decision }).await {
+    pub fn respond(&self, id: u64, decision: Answer) {
+        if let Err(error) = self.commands.send(Command::Respond { id, decision }) {
             warn!(%error, id, "failed to deliver permission answer");
         }
     }
 }
 
-type PendingMap = HashMap<u64, (oneshot::Sender<Permission>, Vec<Grant>)>;
+/// A request that waits for an answer.
+struct Pending {
+    respond: oneshot::Sender<Permission>,
+    call: ToolCall,
+    grants: Vec<Grant>,
+}
 
 async fn listen(
-    mut cmd_rx: mpsc::Receiver<Command>,
-    request_tx: broadcast::Sender<PermissionRequest>,
-    pending: Arc<Mutex<PendingMap>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    events: broadcast::Sender<PermissionEvent>,
     policy: ToolPolicy,
 ) {
+    // In the order they were made, which is the order they are shown in.
+    let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
     while let Some(command) = cmd_rx.recv().await {
         match command {
             Command::Request { request, respond } => {
                 let id = request.id;
-                // Resolved here, while the raw arguments are in hand, so the
-                // answer path never re-parses the call.
-                let grants = Grant::all_of(&ToolCall {
+                let call = ToolCall {
                     id: id.to_string(),
                     name: request.name.clone(),
                     arguments: request.arguments.clone(),
                     signature: None,
-                });
-
-                if request_tx.send(request).is_err() {
-                    drop(respond);
-                } else {
-                    pending
-                        .lock()
-                        .expect("pending lock")
-                        .insert(id, (respond, grants));
+                };
+                // Nobody to ask: dropping `respond` denies the call.
+                if events.send(PermissionEvent::Requested(request)).is_ok() {
+                    // Resolved here, while the raw arguments are in hand, so the
+                    // answer path never re-parses the call.
+                    let grants = Grant::all_of(&call);
+                    pending.insert(
+                        id,
+                        Pending {
+                            respond,
+                            call,
+                            grants,
+                        },
+                    );
                 }
             }
             Command::Respond { id, decision } => {
-                let Some((respond, grants)) = pending.lock().expect("pending lock").remove(&id)
-                else {
+                let Some(answered) = pending.remove(&id) else {
                     continue;
                 };
-                let permission = policy.answer(&grants, decision).await;
-                let _ = respond.send(permission);
+                let permission = policy.answer(&answered.grants, decision).await;
+                let _ = answered.respond.send(permission);
+                settle_covered(&mut pending, &events, &policy).await;
             }
+            Command::Withdraw { id } => {
+                if pending.remove(&id).is_some() {
+                    let _ = events.send(PermissionEvent::Settled(id));
+                }
+            }
+        }
+    }
+}
+
+/// Several agents can wait at once, so an answer for the session or for good may
+/// decide other requests too. The user is not asked again for those.
+async fn settle_covered(
+    pending: &mut BTreeMap<u64, Pending>,
+    events: &broadcast::Sender<PermissionEvent>,
+    policy: &ToolPolicy,
+) {
+    let mut settled = Vec::new();
+    for (id, request) in pending.iter() {
+        match policy.check(&request.call).await {
+            Decision::Allow => settled.push((*id, Permission::Allowed)),
+            Decision::Deny => settled.push((*id, Permission::Denied)),
+            Decision::Ask => {}
+        }
+    }
+    for (id, permission) in settled {
+        if let Some(request) = pending.remove(&id) {
+            let _ = request.respond.send(permission);
+            let _ = events.send(PermissionEvent::Settled(id));
         }
     }
 }
@@ -615,6 +677,30 @@ mod tests {
             name: name.into(),
             arguments: "{}".into(),
             signature: None,
+        }
+    }
+
+    fn from_main(call: &ToolCall) -> ToolAuthorization<'_> {
+        ToolAuthorization {
+            call,
+            title: None,
+            subagent: None,
+        }
+    }
+
+    /// Fails a test that would otherwise wait forever.
+    async fn soon<T>(future: impl Future<Output = T>) -> T {
+        let limit = tokio::time::timeout(Duration::from_secs(5), future);
+        limit.await.expect("nothing happened")
+    }
+
+    /// The next event, which has to be a request.
+    async fn next_request(
+        events: &mut (impl Stream<Item = PermissionEvent> + Unpin),
+    ) -> PermissionRequest {
+        match soon(events.next()).await.expect("event") {
+            PermissionEvent::Requested(request) => request,
+            PermissionEvent::Settled(id) => panic!("request {id} settled"),
         }
     }
 
@@ -676,10 +762,10 @@ mod tests {
         let policy = session_policy("respond");
         let manager = AlanPermissionManager::init(policy);
         let handler = manager.handler();
-        let handle = tokio::spawn(async move { manager.authorize(&call("bash"), None).await });
-        let request = handler.subscribe().next().await.expect("request");
-        handler.respond(request.id, Answer::Allowed).await;
-        assert_eq!(handle.await.expect("task"), Permission::Allowed);
+        let handle = tokio::spawn(async move { manager.authorize(from_main(&call("bash"))).await });
+        let request = next_request(&mut handler.subscribe()).await;
+        handler.respond(request.id, Answer::Allowed);
+        assert_eq!(soon(handle).await.expect("task"), Permission::Allowed);
     }
 
     #[tokio::test]
@@ -689,7 +775,7 @@ mod tests {
         let policy = session_policy("no-subscriber");
         let manager = AlanPermissionManager::init(policy);
         assert_eq!(
-            manager.authorize(&shell("bun dev"), None).await,
+            manager.authorize(from_main(&shell("bun dev"))).await,
             Permission::Denied
         );
     }
@@ -701,15 +787,17 @@ mod tests {
         let handler1 = manager1.handler();
 
         // Strict mode asks; the user approves for the session.
-        let handle = tokio::spawn(async move { manager1.authorize(&shell("bun dev"), None).await });
-        let request = handler1.subscribe().next().await.expect("request");
-        handler1.respond(request.id, Answer::AllowedSession).await;
-        assert_eq!(handle.await.expect("task"), Permission::Allowed);
+        let handle =
+            tokio::spawn(async move { manager1.authorize(from_main(&shell("bun dev"))).await });
+        let request = next_request(&mut handler1.subscribe()).await;
+        handler1.respond(request.id, Answer::AllowedSession);
+        assert_eq!(soon(handle).await.expect("task"), Permission::Allowed);
 
         // Second manager shares the same policy state; same call should be allowed.
         let manager2 = AlanPermissionManager::init(policy);
         let handler2 = manager2.handler();
-        let handle = tokio::spawn(async move { manager2.authorize(&shell("bun dev"), None).await });
+        let handle =
+            tokio::spawn(async move { manager2.authorize(from_main(&shell("bun dev"))).await });
         // No request should appear — the exact grant was recorded.
         let mut rx = handler2.subscribe();
         tokio::select! {
@@ -777,15 +865,134 @@ mod tests {
         let mut requests = handler.subscribe();
         let handle = tokio::spawn(async move {
             manager
-                .authorize(&shell("docker run pg"), Some("starting postgres"))
+                .authorize(ToolAuthorization {
+                    title: Some("starting postgres"),
+                    ..from_main(&shell("docker run pg"))
+                })
                 .await
         });
 
-        let request = requests.next().await.expect("request");
+        let request = next_request(&mut requests).await;
         assert_eq!(request.title.as_deref(), Some("starting postgres"));
         assert!(request.arguments.contains("docker run pg"));
-        handler.respond(request.id, Answer::Denied).await;
-        assert_eq!(handle.await.expect("task"), Permission::Denied);
+        handler.respond(request.id, Answer::Denied);
+        assert_eq!(soon(handle).await.expect("task"), Permission::Denied);
+    }
+
+    /// Start asking for `command` as the subagent `name`.
+    fn ask_as(
+        manager: &Arc<AlanPermissionManager>,
+        name: &str,
+        command: &str,
+    ) -> tokio::task::JoinHandle<Permission> {
+        let (manager, name, call) = (Arc::clone(manager), name.to_owned(), shell(command));
+        tokio::spawn(async move {
+            let request = ToolAuthorization {
+                subagent: Some(&name),
+                ..from_main(&call)
+            };
+            manager.authorize(request).await
+        })
+    }
+
+    #[tokio::test]
+    async fn requests_of_several_agents_each_get_their_own_answer() {
+        let manager = Arc::new(AlanPermissionManager::init(session_policy("several")));
+        let handler = manager.handler();
+        let mut events = handler.subscribe();
+        let mut waiting = Vec::new();
+        for n in 0..5 {
+            let task = ask_as(&manager, &format!("agent-{n}"), &format!("tool{n} run"));
+            let request = next_request(&mut events).await;
+            assert_eq!(request.subagent, Some(format!("agent-{n}")));
+            waiting.push((request.id, task));
+        }
+
+        // The last one first, and every other one denied.
+        for (n, (id, task)) in waiting.into_iter().enumerate().rev() {
+            let (answer, expected) = match n % 2 {
+                0 => (Answer::Allowed, Permission::Allowed),
+                _ => (Answer::Denied, Permission::Denied),
+            };
+            handler.respond(id, answer);
+            assert_eq!(soon(task).await.expect("task"), expected, "agent-{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_settles_the_other_requests_it_covers() {
+        for (answer, expected) in [
+            (Answer::AllowedSession, Permission::Allowed),
+            (Answer::DeniedSession, Permission::Denied),
+        ] {
+            let manager = Arc::new(AlanPermissionManager::init(session_policy("covered")));
+            let handler = manager.handler();
+            let mut events = handler.subscribe();
+            let first = ask_as(&manager, "a", "cargo test");
+            let first_id = next_request(&mut events).await.id;
+            let same = ask_as(&manager, "b", "cargo test");
+            let same_id = next_request(&mut events).await.id;
+            let other = ask_as(&manager, "c", "npm test");
+            let other_id = next_request(&mut events).await.id;
+
+            handler.respond(first_id, answer);
+
+            assert_eq!(soon(first).await.expect("task"), expected);
+            assert_eq!(soon(same).await.expect("task"), expected);
+            assert_eq!(
+                soon(events.next()).await,
+                Some(PermissionEvent::Settled(same_id))
+            );
+            assert!(!other.is_finished(), "nobody answered this one");
+            handler.respond(other_id, Answer::Allowed);
+            assert_eq!(soon(other).await.expect("task"), Permission::Allowed);
+        }
+    }
+
+    /// "Allow once" is for the call on the screen, not for its twin.
+    #[tokio::test]
+    async fn allowing_once_does_not_settle_the_same_call_of_another_agent() {
+        let manager = Arc::new(AlanPermissionManager::init(session_policy("once")));
+        let handler = manager.handler();
+        let mut events = handler.subscribe();
+        let first = ask_as(&manager, "a", "cargo test");
+        let first_id = next_request(&mut events).await.id;
+        let twin = ask_as(&manager, "b", "cargo test");
+        let twin_id = next_request(&mut events).await.id;
+
+        handler.respond(first_id, Answer::Allowed);
+        assert_eq!(soon(first).await.expect("task"), Permission::Allowed);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!twin.is_finished());
+
+        handler.respond(twin_id, Answer::Denied);
+        assert_eq!(soon(twin).await.expect("task"), Permission::Denied);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_takes_its_request_back() {
+        let manager = Arc::new(AlanPermissionManager::init(session_policy("withdrawn")));
+        let mut events = manager.handler().subscribe();
+        let task = ask_as(&manager, "a", "cargo test");
+        let id = next_request(&mut events).await.id;
+
+        task.abort();
+
+        assert_eq!(
+            soon(events.next()).await,
+            Some(PermissionEvent::Settled(id))
+        );
+    }
+
+    #[tokio::test]
+    async fn managing_subagents_needs_no_permission() {
+        let manager = AlanPermissionManager::init(session_policy("manage"));
+        let _events = manager.handler().subscribe();
+
+        for name in ["spawn_agent", "message_agent", "stop_agent"] {
+            let permission = manager.authorize(from_main(&call(name))).await;
+            assert_eq!(permission, Permission::Allowed, "{name}");
+        }
     }
 
     /// Web tools are granted by their whole argument object, so a title left
@@ -814,7 +1021,7 @@ mod tests {
         // Never subscribe: the actor finds no listeners and drops the
         // responder, so authorize denies instead of hanging.
         assert_eq!(
-            manager.authorize(&call("bash"), None).await,
+            manager.authorize(from_main(&call("bash"))).await,
             Permission::Denied
         );
     }
@@ -824,11 +1031,11 @@ mod tests {
         let policy = session_policy("stale");
         let manager = AlanPermissionManager::init(policy);
         let handler = manager.handler();
-        let handle = tokio::spawn(async move { manager.authorize(&call("bash"), None).await });
-        let request = handler.subscribe().next().await.expect("request");
-        handler.respond(request.id + 999, Answer::Denied).await;
-        handler.respond(request.id, Answer::Allowed).await;
-        assert_eq!(handle.await.expect("task"), Permission::Allowed);
+        let handle = tokio::spawn(async move { manager.authorize(from_main(&call("bash"))).await });
+        let request = next_request(&mut handler.subscribe()).await;
+        handler.respond(request.id + 999, Answer::Denied);
+        handler.respond(request.id, Answer::Allowed);
+        assert_eq!(soon(handle).await.expect("task"), Permission::Allowed);
     }
 
     #[tokio::test]
@@ -837,7 +1044,7 @@ mod tests {
         policy.set_policy(Policy::Free);
         let manager = AlanPermissionManager::init(policy);
         assert_eq!(
-            manager.authorize(&shell("bun dev --host"), None).await,
+            manager.authorize(from_main(&shell("bun dev --host"))).await,
             Permission::Allowed
         );
     }
@@ -1185,15 +1392,17 @@ mod tests {
         let handler = manager.handler();
         let spawned = Arc::clone(&manager);
         let handle =
-            tokio::spawn(async move { spawned.authorize(&shell("rm -rf /tmp/x"), None).await });
-        let request = handler.subscribe().next().await.expect("request");
-        handler.respond(request.id, Answer::DeniedSession).await;
-        assert_eq!(handle.await.expect("task"), Permission::Denied);
+            tokio::spawn(
+                async move { spawned.authorize(from_main(&shell("rm -rf /tmp/x"))).await },
+            );
+        let request = next_request(&mut handler.subscribe()).await;
+        handler.respond(request.id, Answer::DeniedSession);
+        assert_eq!(soon(handle).await.expect("task"), Permission::Denied);
 
         // The same call again: refused without a request reaching the UI.
         let mut requests = handler.subscribe();
         assert_eq!(
-            manager.authorize(&shell("rm -rf /tmp/x"), None).await,
+            manager.authorize(from_main(&shell("rm -rf /tmp/x"))).await,
             Permission::Denied
         );
         assert!(
@@ -1251,10 +1460,11 @@ mod tests {
         let policy = session_policy("stop");
         let manager = AlanPermissionManager::init(policy);
         let handler = manager.handler();
-        let handle = tokio::spawn(async move { manager.authorize(&shell("bun dev"), None).await });
-        let request = handler.subscribe().next().await.expect("request");
-        handler.respond(request.id, Answer::Stop).await;
-        assert_eq!(handle.await.expect("task"), Permission::Denied);
+        let handle =
+            tokio::spawn(async move { manager.authorize(from_main(&shell("bun dev"))).await });
+        let request = next_request(&mut handler.subscribe()).await;
+        handler.respond(request.id, Answer::Stop);
+        assert_eq!(soon(handle).await.expect("task"), Permission::Denied);
     }
 
     fn grant_of(command: &str, args: Option<&str>) -> Grant {

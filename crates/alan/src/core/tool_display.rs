@@ -196,6 +196,11 @@ mod tests {
             Entry::Prompt("steer".into()),
             Entry::Info("switched model".into()),
             Entry::Error("boom".into()),
+            Entry::SubagentReport(agent::SubagentReport {
+                name: "scout".into(),
+                outcome: agent::SubagentOutcome::Finished,
+                text: "done".into(),
+            }),
             // Rendered as "(empty response)".
             Entry::Response(String::new()),
         ] {

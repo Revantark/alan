@@ -1,9 +1,10 @@
-use super::event::{AgentEvent, emit_event};
+use super::event::{AgentEvent, cancelled, emit_event};
 use super::{Agent, Mode};
 use crate::AgentMessage;
 use crate::Skill;
 use crate::agent::persistence;
 use crate::context::AgentContext;
+use crate::subagent::MainAgent;
 use crate::tool_title::request_title;
 use crate::{AgentError, AgentStream};
 use futures_util::StreamExt;
@@ -82,6 +83,9 @@ fn attach_context(
 ) -> AgentMessage {
     let first_message = context.messages.is_empty();
     let mode_instruction = match agent.mode() {
+        // The plan and review instructions are about talking to the user, which
+        // a subagent does not do.
+        Mode::Plan | Mode::Review if agent.identity.is_some() => Some(SUBAGENT_READ_ONLY),
         Mode::Plan => {
             if agent.take_plan_intro() {
                 Some(PLAN_INTRO)
@@ -139,7 +143,17 @@ async fn run_prompt_with_message(
     persistence::ensure_session(agent, &model, None).await?;
     persistence::append_context_message(agent, &mut context, user_msg_with_ctx).await?;
 
+    prepare_subagents(agent, &model, &mut context).await;
     let result = super::tool_loop::run_with(agent, &model, &mut context, cx).await;
+
+    if result.is_err()
+        && let Some(subagents) = &agent.subagents
+    {
+        // Nobody is left to read their reports. The next run gets them, and can
+        // set them to work again.
+        subagents.stop_all().await;
+        super::tool_loop::bill_subagents(agent, &mut context).await?;
+    }
 
     if result.is_err()
         && let Some(usage) = cx.round_usage.as_ref()
@@ -151,6 +165,23 @@ async fn run_prompt_with_message(
 
     save_partial_on_error(agent, &mut context, &result, cx.partial).await?;
     result
+}
+
+/// Offer the subagent tools, with the models and the setup of this run.
+async fn prepare_subagents(agent: &Agent, model: &Model, context: &mut AgentContext) {
+    let Some(subagents) = &agent.subagents else {
+        return;
+    };
+    let main = MainAgent {
+        model: model.clone(),
+        tools: context.tools.clone(),
+        mode: agent.mode(),
+        max_tool_rounds: agent.max_tool_rounds,
+        working_directory: agent.working_directory.clone(),
+        permissions: Arc::clone(&agent.pm),
+        session_id: agent.session_id.lock().await.clone(),
+    };
+    context.replace_subagent_tools(subagents.begin_run(main).await);
 }
 
 /// If the prompt failed but produced partial output, persist it so the
@@ -253,17 +284,20 @@ pub(super) async fn stream_round(
         ..RequestOptions::default()
     };
 
-    let mut stream_resp = model
-        .stream(CompletionInput {
-            messages: &messages,
-            tools: &tools,
-            options: &options,
-            extensions: &extensions,
-        })
-        .await?;
+    let request = model.stream(CompletionInput {
+        messages: &messages,
+        tools: &tools,
+        options: &options,
+        extensions: &extensions,
+    });
+    // A slow server can take minutes to start answering.
+    let mut stream_resp = tokio::select! {
+        biased;
+        () = cancelled(cx.cancellation) => return Err(AgentError::Aborted),
+        response = request => response?,
+    };
 
     let mut builder = LlmResponseBuilder::new();
-    cx.partial.clear();
     cx.round_usage = None;
     cx.round_usage_applied = false;
     // Usage is a provider snapshot. Keep the latest snapshot for this round;
@@ -331,7 +365,10 @@ pub(super) async fn stream_round(
         }
     }
 
-    Ok((builder.finish().map_err(ModelError::from)?, round_usage))
+    let response = builder.finish().map_err(ModelError::from)?;
+    // The response is whole, so there is no partial output left to save.
+    cx.partial.clear();
+    Ok((response, round_usage))
 }
 
 fn aggregate_usage(current: &Usage, round: &Usage) -> Usage {
@@ -407,6 +444,11 @@ vague idea to implementable detailed idea";
 const PLAN_REMINDER: &str = "\
 Plan mode is still on — do not edit any files. Continue resolving open \
 questions, or present the plan once all are settled.";
+
+/// Attached to what a subagent is told while plan or review mode is on.
+const SUBAGENT_READ_ONLY: &str = "\
+This session is read-only for now: investigate and report, but do not change \
+any files, with bash neither.";
 
 /// Guidelines attached to the first user message after review mode is
 /// entered.

@@ -49,8 +49,8 @@ pub enum AlanAction {
     SetLoadingDots(bool),
     SetSteering(Option<String>),
     CancelSteer,
-    /// A pending permission request was answered; ChatView restores focus.
-    PermissionAnswered(Answer),
+    /// The permission request with this id was answered.
+    PermissionAnswered(u64, Answer),
     /// A message the app wants surfaced to the user.
     NotifyUser(String),
     Raw(Event),

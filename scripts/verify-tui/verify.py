@@ -107,7 +107,8 @@ class App:
         """The lines of the conversation, without padding and empty ones."""
         lines = [line.rstrip("▌ ").strip() for line in self.screen().splitlines()[1:]]
         for index, line in enumerate(lines):
-            if re.match(r"\S (idle|thinking)", line) or line.startswith("Permission req"):
+            status = re.match(r"\S (idle|thinking|waiting for \d+ subagent)", line)
+            if status or line.startswith("Permission req"):
                 lines = lines[:index]
                 break
         return [line for line in lines if line]
@@ -678,6 +679,226 @@ def requests(app):
     for earlier, later in zip(sent, sent[1:]):
         start = later["messages"][: len(earlier["messages"])]
         check(start == earlier["messages"], "history was rewritten")
+
+
+def band(screen):
+    """The lines of the subagents at work, by name."""
+    pattern = rf"^\s*[{SPINNER}] (\w+) · (\d+s · .*?)\s*$"
+    return dict(re.findall(pattern, screen, re.MULTILINE))
+
+
+def processes(command):
+    """The ids of the processes that run exactly this command."""
+    listed = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+    lines = [line.split(maxsplit=1) for line in listed.stdout.splitlines()]
+    return {line[0] for line in lines if line[1:] == [command]}
+
+
+@case
+def team(app):
+    """Three subagents work at once, each on its own line, and report."""
+    app.start()
+    app.send("team")
+    app.until(
+        lambda s: len(band(s)) == 3 and "waiting for 3 subagents" in s
+        and s.count("meeting the others") == 3,
+        "three working subagents",
+    )
+    app.keep("working")
+    for name, line in band(app.screen()).items():
+        check(f"scripted · meeting the others as {name}" in line, line)
+    # Each one waits for the other two, so they only end when they overlap.
+    app.finish("The team is done.")
+    app.keep("after")
+    chat = app.chat()
+    check(chat[:2] == ["team", "✓ Ran 3 tools"], chat)
+    for name in ["alpha", "beta", "gamma"]:
+        check(f"✓ {name} finished" in chat, chat)
+    check(not band(app.screen()), "a finished subagent keeps its line")
+    check("met them all" not in app.screen(), "a report is shown while closed")
+
+    app.key("C-o")
+    app.until_text("alpha met them all.")
+    app.keep("opened")
+    app.key("C-o")
+    app.until(lambda s: "met them all" not in s, "the details to close")
+
+    first = next(r for r in app.server.requests if r["messages"][0]["content"] == "You are alpha.")
+    names = [tool["function"]["name"] for tool in first["tools"]]
+    check("bash" in names and "spawn_agent" not in names, names)
+    check(first["messages"][1]["content"].startswith("alpha"), first["messages"])
+
+
+@case
+def askers(app):
+    """Requests of two subagents wait in line, and each gets its own answer."""
+    app.start()
+    app.send("askers")
+    app.until_text("Permission required for first: making the first file")
+    app.until_text("Permission required for first (+1 waiting): making the first file")
+    app.keep("two requests")
+    check("$ touch first.txt" in app.screen(), "the command is missing")
+    time.sleep(0.5)
+    # A double tap: the second key must not allow a request nobody has read.
+    app.tmux("send-keys", "-t", "alan", "1", "1")
+    app.until_text("Permission required for second: making the second file")
+    app.keep("the second request")
+    check("$ touch second.txt" in app.screen(), "the first command is still shown")
+    time.sleep(0.5)
+    app.key("8")
+    app.finish("Both asked.")
+    app.keep("after")
+    check((app.project / "first.txt").exists(), "an allowed tool did not run")
+    check(not (app.project / "second.txt").exists(), "a denied tool ran")
+
+
+@case
+def typing(app):
+    """The user can talk to the main agent while a subagent works."""
+    app.start()
+    app.send("patient")
+    app.until_text("waiting for 1 subagent ")
+    app.send("howgoes it?")
+    app.until_text("Still working on it.")
+    app.keep("answered while waiting")
+    check("slow" in band(app.screen()), "the subagent did not keep working")
+    app.finish("Now it is done.")
+    app.keep("after")
+    expected = [
+        "patient",
+        "✓ starting slow",
+        "0 of 1 so far.",
+        "howgoes it?",
+        "Still working on it.",
+        "✓ slow finished",
+        "Now it is done.",
+    ]
+    check(app.chat() == expected, app.chat())
+
+
+@case
+def stopping(app):
+    """Ctrl+C stops every subagent, also while one asks for permission."""
+    command = "sleep 86399.25"
+    others = processes(command)
+    app.start()
+    app.send("stuck")
+    app.until_text("Permission required for asker: asking")
+    app.until(lambda s: len(band(s)) == 3, "three subagents")
+    app.keep("working")
+    check(processes(command) - others, "the command of a subagent does not run")
+    app.key("C-c")
+    app.until(lambda s: re.search(r"\S idle", s) and not band(s), "everything to stop")
+    app.keep("stopped")
+    check("Permission required" not in app.screen(), "the prompt stays open")
+    time.sleep(0.3)
+    check(not processes(command) - others, "a command is still running")
+    check(not (app.project / "asked.txt").exists(), "a tool ran without an answer")
+
+    sent = len(app.server.requests)
+    time.sleep(0.5)
+    check(len(app.server.requests) == sent, "a stopped subagent still talks to the model")
+    app.run("single", "One file.")
+    chat = app.chat()
+    for name in ["sleeper1", "sleeper2", "asker"]:
+        check(f"✗ {name} was stopped" in chat, chat)
+
+
+@case
+def crash(app):
+    """One subagent fails; the other and the main agent carry on."""
+    app.start()
+    app.run("crash", "One of them failed.")
+    chat = app.chat()
+    check(any(re.match("✗ broken failed: .*fell over", line) for line in chat), chat)
+    check("✓ healthy finished" in chat, chat)
+
+
+@case
+def headlessteam(app):
+    """alan -p waits for every subagent and prints only the last answer."""
+    done = subprocess.run(
+        [app.binary, "-p", "team"],
+        cwd=app.project,
+        env=app.environment(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    app.shots.append(("stdout", done.stdout))
+    answer = done.stdout.split("\nSession saved.")[0].strip()
+    check(answer == "The team is done.", done.stdout + done.stderr)
+
+
+@case
+def restart(app):
+    """After a restart the chat is the same, and the subagents are gone."""
+    app.start()
+    app.run("team", "The team is done.")
+    live = app.chat()
+    app.key("C-c")
+    app.until(lambda s: "Session saved" in s, "Alan to quit")
+    app.stop()
+    saved = list((app.home / ".alan/subagents").rglob("*.jsonl"))
+    check(len(saved) == 3, f"{len(saved)} saved subagents")
+
+    app.start("-c")
+    app.keep("resumed")
+    check(app.chat() == live, f"live: {live}\nresumed: {app.chat()}")
+    app.run("remind", "Alpha is gone.")
+    app.key("C-o")
+    app.until_text('there is no subagent "alpha"')
+
+
+@case
+def smallscreens(app):
+    """Subagents, a prompt and the chat share small terminals."""
+    for width, height in [(40, 40), (60, 16), (80, 12), (80, 10), (160, 40)]:
+        app.start(width=width, height=height)
+        app.send("stuck")
+        app.until_text("$ touch asked.txt")
+        app.until_text("waiting for 3 subagents")
+        app.keep(f"{width}x{height}")
+        # Below that only the command and the options fit.
+        check(height < 12 or "required for asker" in app.screen(), "nobody seems to ask")
+        check(height < 16 or len(band(app.screen())) == 3, "a subagent is missing")
+        for option in ["once[1]", "Deny[8]", "session[9]", "Stop[0]"]:
+            check(option in app.screen(), f"{option} is missing at {width}x{height}")
+        time.sleep(0.5)
+        app.key("0")
+        app.until(lambda s: re.search(r"\S idle", s) and not band(s), "everything to stop")
+        app.stop()
+
+
+@case
+def models(app):
+    """/subagents lists, adds and removes the models subagents may use."""
+    app.start()
+
+    def offered():
+        app.run("single", "One file.")
+        tools = {t["function"]["name"]: t["function"] for t in app.server.requests[-1]["tools"]}
+        model = tools["spawn_agent"]["parameters"]["properties"].get("model")
+        app.send("/new")
+        app.until_text("Started a new session.")
+        return model and model["enum"]
+
+    check(offered() is None, "a model is offered before one was added")
+    app.send("/subagents ")
+    app.until_text("Subagent models for mock")
+    app.keep("listed")
+    app.send("/subagents add")
+    app.until_text("Add Subagent Model")
+    app.keep("adding")
+    app.key("Enter")
+    app.until_text("Subagents can use scripted from your next prompt on.")
+    check(offered() == ["scripted"], "the added model is not offered")
+    app.send("/subagents remove")
+    app.until_text("Remove Subagent Model")
+    app.key("Enter")
+    app.until_text("Subagents can no longer use scripted")
+    app.keep("removed")
+    check(offered() is None, "the removed model is still offered")
 
 
 def run_case(name, options):

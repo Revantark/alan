@@ -1,6 +1,6 @@
-use super::event::{AgentEvent, emit_event};
+use super::event::{AgentEvent, cancelled, emit_event};
 use super::prompt::PromptCx;
-use super::{Agent, Mode};
+use super::{Agent, Mode, ToolAuthorization};
 use crate::AgentError;
 use crate::AgentMessage;
 use crate::agent::permissions::Permission;
@@ -8,13 +8,15 @@ use crate::agent::persistence;
 use crate::agent::prompt;
 use crate::context::AgentContext;
 use crate::display::{TOOL_OUTPUT_TAIL_LINES, tail_lines};
+use crate::subagent::Subagents;
 use crate::tool_title::split_title;
 use llm::LlmResponse;
 use providers::Model;
 use tools::ToolOutput;
 
 /// Core agent loop: stream LLM responses and execute tool calls until the
-/// model produces a final answer or `max_tool_rounds` is reached.
+/// model produces a final answer or `max_tool_rounds` is reached. An answer is
+/// final once no subagent is working and every report has been read.
 pub(super) async fn run_with(
     agent: &Agent,
     model: &Model,
@@ -25,19 +27,7 @@ pub(super) async fn run_with(
 
     for _ in 0..agent.max_tool_rounds {
         cx.check_cancelled()?;
-
-        if let Some(steer) = agent.take_pending_steer() {
-            emit_event(
-                cx.events,
-                AgentEvent::SteerConsumed {
-                    text: steer.text.clone(),
-                },
-                cx.cancellation,
-            )
-            .await?;
-            let message = prompt::build_steer_message(steer.text, steer.skills);
-            persistence::append_context_message(agent, context, message).await?;
-        }
+        take_news(agent, context, cx).await?;
 
         let session_id = agent.session_id.lock().await.clone();
         let (response, round_usage) = prompt::stream_round(session_id, model, context, cx).await?;
@@ -53,7 +43,18 @@ pub(super) async fn run_with(
         let calls: Vec<_> = response.tool_calls().cloned().collect();
 
         if calls.is_empty() {
-            return finish_with_response(agent, context, response, cx).await;
+            match &agent.subagents {
+                Some(subagents) if subagents.is_active() => {
+                    // An empty turn is not worth keeping, and some APIs reject it.
+                    if !response.text().trim().is_empty() {
+                        let message = AgentMessage::Assistant(response);
+                        persistence::append_context_message(agent, context, message).await?;
+                    }
+                    wait_for_news(agent, subagents, context, cx).await?;
+                    continue;
+                }
+                _ => return finish_with_response(agent, context, response, cx).await,
+            }
         }
 
         // Persist the assistant message that declares the tool calls.
@@ -64,6 +65,87 @@ pub(super) async fn run_with(
     }
 
     Err(AgentError::MaxToolRounds)
+}
+
+/// Add what arrived since the last round to the conversation: a message from
+/// the user and the reports of subagents. Returns whether there was anything.
+async fn take_news(
+    agent: &Agent,
+    context: &mut AgentContext,
+    cx: &mut PromptCx<'_>,
+) -> Result<bool, AgentError> {
+    let mut has_news = false;
+
+    if let Some(steer) = agent.take_pending_steer() {
+        emit_event(
+            cx.events,
+            AgentEvent::SteerConsumed {
+                text: steer.text.clone(),
+            },
+            cx.cancellation,
+        )
+        .await?;
+        let message = prompt::build_steer_message(steer.text, steer.skills);
+        persistence::append_context_message(agent, context, message).await?;
+        has_news = true;
+    }
+
+    let Some(subagents) = &agent.subagents else {
+        return Ok(has_news);
+    };
+    // One at a time, so that a run that ends here leaves the rest for the next.
+    while let Some(report) = subagents.take_report() {
+        let message = AgentMessage::SubagentReport(report.clone());
+        persistence::append_context_message(agent, context, message).await?;
+        emit_event(
+            cx.events,
+            AgentEvent::SubagentReported(report),
+            cx.cancellation,
+        )
+        .await?;
+        has_news = true;
+    }
+    if bill_subagents(agent, context).await? && cx.stream {
+        let usage = context.usage.clone();
+        emit_event(cx.events, AgentEvent::Usage { usage }, cx.cancellation).await?;
+    }
+    Ok(has_news)
+}
+
+/// The agent has nothing left to do itself: wait until a subagent reports or
+/// the user writes something.
+async fn wait_for_news(
+    agent: &Agent,
+    subagents: &Subagents,
+    context: &mut AgentContext,
+    cx: &mut PromptCx<'_>,
+) -> Result<(), AgentError> {
+    emit_event(cx.events, AgentEvent::WaitingForSubagents, cx.cancellation).await?;
+    // Checked again after waking: the user may take a message back.
+    while !take_news(agent, context, cx).await? {
+        tokio::select! {
+            biased;
+            () = cancelled(cx.cancellation) => return Err(AgentError::Aborted),
+            () = agent.steered() => {}
+            () = subagents.reported() => {}
+        }
+    }
+    Ok(())
+}
+
+/// Add what subagents have cost to the session's total. Only the cost: the token
+/// counts say how full this agent's own context is. Returns whether it changed.
+pub(super) async fn bill_subagents(
+    agent: &Agent,
+    context: &mut AgentContext,
+) -> Result<bool, AgentError> {
+    let cost = agent.subagents.as_ref().map_or(0.0, |s| s.take_cost());
+    if cost <= 0.0 {
+        return Ok(false);
+    }
+    *context.usage.cost.get_or_insert(0.0) += cost;
+    persistence::persist_usage(agent, &context.usage).await?;
+    Ok(true)
 }
 
 /// Emit the `Finished` event and return the final response.
@@ -109,12 +191,11 @@ async fn handle_tool_calls(
         }
 
         let (title, call) = split_title(call);
-        let call_id = call.id.clone();
 
         emit_event(
             cx.events,
             AgentEvent::ToolCallStarted {
-                id: call_id.clone(),
+                id: call.id.clone(),
                 name: call.name.clone(),
                 title: title.clone(),
                 arguments: call.arguments.clone(),
@@ -123,114 +204,58 @@ async fn handle_tool_calls(
         )
         .await?;
 
-        let tool_index = context
-            .tool_indexes
-            .get(&call.name)
-            .copied()
-            .ok_or_else(|| AgentError::ToolNotFound(call.name.clone()))?;
-
-        let decision = agent.pm.authorize(&call, title.as_deref()).await;
-
-        if decision == Permission::Denied {
-            let denial = format!("permission denied for tool \"{}\" by user", call.name);
-            super::persistence::append_context_message(
-                agent,
-                context,
-                AgentMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    content: denial.clone(),
-                    content_parts: vec![],
-                },
-            )
-            .await?;
-            emit_event(
-                cx.events,
-                AgentEvent::ToolCallFailed {
-                    id: call_id,
-                    error: denial,
-                },
-                cx.cancellation,
-            )
-            .await?;
+        // Told to the model instead of ending the run: it can pick another tool,
+        // and a declared call without a result would spoil the conversation.
+        let Some(tool) = context.tool_indexes.get(&call.name) else {
+            let error = format!("tool not found: {}", call.name);
+            fail_tool_call(agent, context, cx, call.id, error).await?;
             continue;
-        }
+        };
+        let tool = &context.tools[*tool];
 
         // Sole guard against edits in plan/review mode. The full tool list is
         // always sent to the model (for a stable cache prefix), so this
         // runtime block is what actually prevents non-read-only tools from
         // running outside Normal mode.
-        if mode != Mode::Normal && !context.tools[tool_index].is_read_only() && call.name != "bash"
-        {
-            return Err(AgentError::ToolNotFound(call.name.clone()));
+        if mode != Mode::Normal && !tool.is_read_only() && call.name != "bash" {
+            let error = format!(
+                "\"{}\" is not available: plan or review mode is on, so no files may be changed",
+                call.name
+            );
+            fail_tool_call(agent, context, cx, call.id, error).await?;
+            continue;
         }
 
-        let executor = context.tools[tool_index].executor();
-        let result = {
-            tokio::select! {
-                biased;
-                changed = cx.cancellation.changed() => {
-                    report_cancelled_tool_call(cx.events, &call_id).await;
-                    changed.map_err(|_| AgentError::Aborted)?;
-                    append_cancelled_results(agent, context, &calls[index..]).await?;
-                    return Err(AgentError::Aborted);
-                }
-                result = executor.execute(&call) => result,
+        let executor = tool.executor();
+        let request = ToolAuthorization {
+            call: &call,
+            title: title.as_deref(),
+            subagent: agent
+                .identity
+                .as_ref()
+                .map(|identity| identity.name.as_str()),
+        };
+        let result = tokio::select! {
+            biased;
+            () = cancelled(cx.cancellation) => {
+                report_cancelled_tool_call(cx.events, &call.id).await;
+                append_cancelled_results(agent, context, &calls[index..]).await?;
+                return Err(AgentError::Aborted);
             }
+            result = async {
+                match agent.pm.authorize(request).await {
+                    Permission::Allowed => executor.execute(&call).await.map_err(|e| e.to_string()),
+                    Permission::Denied => Err(format!(
+                        "permission denied for tool \"{}\" by user",
+                        call.name
+                    )),
+                }
+            } => result,
         };
 
         match result {
-            Ok(output) => {
-                let (output_text, content_parts) = match output {
-                    ToolOutput::Text(text) => (text, vec![]),
-                    ToolOutput::Image { mime_type, data } => {
-                        let description =
-                            format!("[{mime_type} image, {} bytes base64]", data.len());
-                        let data_uri = format!("data:{mime_type};base64,{data}");
-                        (
-                            description,
-                            vec![llm::ContentPart::Image {
-                                image_url: llm::ImageUrl { url: data_uri },
-                            }],
-                        )
-                    }
-                };
-                super::persistence::append_context_message(
-                    agent,
-                    context,
-                    AgentMessage::tool_result_with_parts(&call_id, &output_text, content_parts),
-                )
-                .await?;
-
-                emit_event(
-                    cx.events,
-                    AgentEvent::ToolCallFinished {
-                        id: call_id,
-                        output: tail_lines(&output_text, TOOL_OUTPUT_TAIL_LINES),
-                    },
-                    cx.cancellation,
-                )
-                .await?;
-            }
-            Err(error) => {
-                let error = error.to_string();
-                persistence::append_context_message(
-                    agent,
-                    context,
-                    AgentMessage::ToolResult {
-                        tool_call_id: call_id.clone(),
-                        content: error.clone(),
-                        content_parts: vec![],
-                    },
-                )
-                .await?;
-
-                emit_event(
-                    cx.events,
-                    AgentEvent::ToolCallFailed { id: call_id, error },
-                    cx.cancellation,
-                )
-                .await?;
-            }
+            Ok(output) => finish_tool_call(agent, context, cx, call.id, output).await?,
+            Err(error) => fail_tool_call(agent, context, cx, call.id, error).await?,
         }
 
         if cx.check_cancelled().is_err() {
@@ -240,6 +265,71 @@ async fn handle_tool_calls(
     }
 
     Ok(())
+}
+
+async fn finish_tool_call(
+    agent: &Agent,
+    context: &mut AgentContext,
+    cx: &mut PromptCx<'_>,
+    call_id: String,
+    output: ToolOutput,
+) -> Result<(), AgentError> {
+    let (output_text, content_parts) = match output {
+        ToolOutput::Text(text) => (text, vec![]),
+        ToolOutput::Image { mime_type, data } => {
+            let description = format!("[{mime_type} image, {} bytes base64]", data.len());
+            let data_uri = format!("data:{mime_type};base64,{data}");
+            (
+                description,
+                vec![llm::ContentPart::Image {
+                    image_url: llm::ImageUrl { url: data_uri },
+                }],
+            )
+        }
+    };
+    persistence::append_context_message(
+        agent,
+        context,
+        AgentMessage::tool_result_with_parts(&call_id, &output_text, content_parts),
+    )
+    .await?;
+
+    emit_event(
+        cx.events,
+        AgentEvent::ToolCallFinished {
+            id: call_id,
+            output: tail_lines(&output_text, TOOL_OUTPUT_TAIL_LINES),
+        },
+        cx.cancellation,
+    )
+    .await
+}
+
+/// Give the model `error` as the result of its call.
+async fn fail_tool_call(
+    agent: &Agent,
+    context: &mut AgentContext,
+    cx: &mut PromptCx<'_>,
+    call_id: String,
+    error: String,
+) -> Result<(), AgentError> {
+    persistence::append_context_message(
+        agent,
+        context,
+        AgentMessage::ToolResult {
+            tool_call_id: call_id.clone(),
+            content: error.clone(),
+            content_parts: vec![],
+        },
+    )
+    .await?;
+
+    emit_event(
+        cx.events,
+        AgentEvent::ToolCallFailed { id: call_id, error },
+        cx.cancellation,
+    )
+    .await
 }
 
 /// Persist a placeholder tool result for each declared call that was cancelled

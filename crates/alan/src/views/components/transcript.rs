@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::text::wrap_text;
-use super::tool_run::{draw_spinner, run_lines};
+use super::tool_run::{draw_spinner, report_lines, run_lines};
 use crate::core::Entry;
 use crate::core::tool_display::{ToolRun, run_length};
 use crate::views::theme;
@@ -113,7 +113,7 @@ impl TranscriptLayout {
             let entry_count = run.max(1);
 
             if run == 0 {
-                let lines = wrap_entry(&entries[first_entry], width, content_width);
+                let lines = wrap_entry(&entries[first_entry], width, content_width, inputs.open);
                 self.lines.extend(lines);
             } else {
                 self.append_run(entries, first_entry..first_entry + run, inputs);
@@ -204,7 +204,13 @@ impl TranscriptLayout {
 fn has_own_gap(entry: Option<&Entry>) -> bool {
     matches!(
         entry,
-        Some(Entry::Response(_) | Entry::Reasoning(_) | Entry::Info(_) | Entry::Error(_))
+        Some(
+            Entry::Response(_)
+                | Entry::Reasoning(_)
+                | Entry::Info(_)
+                | Entry::SubagentReport(_)
+                | Entry::Error(_)
+        )
     )
 }
 
@@ -218,7 +224,8 @@ pub(super) fn scrollbar_position(scroll: usize, max_scroll: usize, content_heigh
         / max_scroll
 }
 
-fn wrap_entry(entry: &Entry, width: usize, content_width: usize) -> Vec<Line<'static>> {
+/// `open` shows what is otherwise left out, like the text of a report.
+fn wrap_entry(entry: &Entry, width: usize, content_width: usize, open: bool) -> Vec<Line<'static>> {
     match entry {
         Entry::Prompt(text) => {
             let mut lines = Vec::new();
@@ -272,6 +279,12 @@ fn wrap_entry(entry: &Entry, width: usize, content_width: usize) -> Vec<Line<'st
         Entry::ToolCall { .. } => {
             let run = ToolRun::new(std::slice::from_ref(entry), false);
             run_lines(&run, false, width).lines
+        }
+        Entry::SubagentReport(report) => {
+            let mut lines = vec![Line::default()];
+            lines.extend(report_lines(report, open, width));
+            lines.push(Line::default());
+            lines
         }
         Entry::Error(text) => {
             let mut lines = vec![Line::default()];
@@ -721,6 +734,48 @@ mod tests {
                 "Postgres uses it.",
                 "",
             ]
+        );
+    }
+
+    #[test]
+    fn a_report_is_one_line_until_the_details_are_opened() {
+        let report = |outcome, text: &str| {
+            Entry::SubagentReport(agent::SubagentReport {
+                name: "scout".into(),
+                outcome,
+                text: text.into(),
+            })
+        };
+        let entries = [
+            done("spawning"),
+            report(
+                agent::SubagentOutcome::Finished,
+                "Three callers.\nAll in a.rs.",
+            ),
+            report(agent::SubagentOutcome::Failed("HTTP 500".into()), ""),
+        ];
+
+        assert_eq!(
+            laid_out(&entries, inputs(1)),
+            [
+                "",
+                "✓ spawning",
+                "",
+                "✓ scout finished",
+                "",
+                "",
+                "✗ scout failed: HTTP 500",
+                "",
+            ]
+        );
+        let open = LayoutInputs {
+            open: true,
+            ..inputs(1)
+        };
+        let opened = laid_out(&entries[1..], open);
+        assert_eq!(
+            opened[1..4],
+            ["✓ scout finished", "Three callers.", "All in a.rs."]
         );
     }
 

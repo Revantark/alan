@@ -4,6 +4,7 @@ use super::text::{truncate_single_line, wrap_text};
 use crate::core::chat::ToolStatus;
 use crate::core::tool_display::{ToolRun, ToolStep};
 use crate::views::theme;
+use agent::{SubagentOutcome, SubagentReport};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::time::Duration;
@@ -111,6 +112,36 @@ pub(super) fn run_lines(run: &ToolRun<'_>, open: bool, width: usize) -> RunLines
         }
     }
     drawn
+}
+
+/// The report of a subagent, drawn like a tool call: how it went, and what it
+/// said when opened.
+pub(super) fn report_lines(
+    report: &SubagentReport,
+    open: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let name = &report.name;
+    let failed = |reason: &str| ToolStatus::Failed(reason.to_owned());
+    let (status, headline) = match &report.outcome {
+        SubagentOutcome::Finished => (ToolStatus::Completed, format!("{name} finished")),
+        SubagentOutcome::Unfinished => (
+            failed("unfinished"),
+            format!("{name} used up its tool rounds before it was finished"),
+        ),
+        SubagentOutcome::Failed(error) => (failed(error), format!("{name} failed: {error}")),
+        SubagentOutcome::Stopped => (failed("stopped"), format!("{name} was stopped")),
+    };
+    let mut drawn = RunLines::default();
+    drawn.push_marked(&status, &headline, 0, width);
+    if open {
+        let text = match report.text.trim() {
+            "" => "(it wrote nothing)",
+            text => text,
+        };
+        drawn.push_text(text, theme::MUTED_FG, MARK_WIDTH, width);
+    }
+    drawn.lines
 }
 
 /// The spinner after turning for `elapsed`.

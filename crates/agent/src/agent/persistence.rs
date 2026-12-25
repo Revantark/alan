@@ -12,7 +12,8 @@ use super::Agent;
 /// session file; subsequent calls are no-ops.
 ///
 /// `parent` records the session this one was derived from; `None` for a fresh
-/// start (the normal prompt path).
+/// start (the normal prompt path). A subagent's session names the subagent and
+/// has the main agent's session as its parent.
 pub(super) async fn ensure_session(
     agent: &Agent,
     model: &Model,
@@ -35,13 +36,21 @@ pub(super) async fn ensure_session(
         }))
     })?;
 
+    let (parent, name) = match &agent.identity {
+        Some(identity) => (
+            Some(identity.main_session.clone()),
+            Some(identity.name.clone()),
+        ),
+        None => (parent, None),
+    };
     let session = manager
-        .create(
+        .create_named(
             pwd,
             model.info().provider.0.clone(),
             model.info().id.clone(),
             model.reasoning_effort(),
             parent,
+            name,
         )
         .await?;
 

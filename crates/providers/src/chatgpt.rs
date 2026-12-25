@@ -69,9 +69,10 @@ pub mod constants {
     pub const ORIGINATOR: &str = "alan";
     /// Protocol revision sent in the `version` header. The backend gates newer
     /// models on a minimum client version: on 2026-10-08 `gpt-5.6-luna`
-    /// rejected the crate version `0.1.0`. `originator` and `User-Agent` still
+    /// rejected the crate version `0.1.0`, and on 2026-12-25 `gpt-6.2-sol` and
+    /// `gpt-6.3-astra` rejected `0.161.0`. `originator` and `User-Agent` still
     /// identify us as `alan`. Bump when the backend demands a newer contract.
-    pub const PROTOCOL_VERSION: &str = "0.161.0";
+    pub const PROTOCOL_VERSION: &str = "0.177.0";
     /// Beta opt-in header sent with every request.
     pub const OPENAI_BETA: &str = "responses=experimental";
 }
@@ -303,10 +304,14 @@ impl ChatGptProvider {
     }
 }
 
+/// The largest context the ChatGPT backend accepts, the same for every model.
+const CONTEXT_LENGTH: u64 = 872_000;
+
 fn default_models() -> Vec<ModelInfo> {
     let models = [
-        ("gpt-6-astra", "GPT-6 Astra"),
-        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
         ("gpt-6-luna", "GPT-6 Luna"),
     ];
     models
@@ -315,7 +320,7 @@ fn default_models() -> Vec<ModelInfo> {
             id: id.to_string(),
             name: name.to_string(),
             pricing: None,
-            context_length: Some(1_000_000),
+            context_length: Some(CONTEXT_LENGTH),
             reasoning: None,
         })
         .to_vec()

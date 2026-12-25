@@ -19,6 +19,14 @@ use ratatui::widgets::Block;
 use ratatui::widgets::Padding;
 use ratatui::widgets::Paragraph;
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// How long the request of a subagent, or one that takes the place of another, is
+/// on the screen before keys answer it. These come up at any moment, and a key
+/// meant for the message being typed or for the previous request must not answer
+/// one that nobody has read.
+const MIN_READING_TIME: Duration = Duration::from_millis(400);
 
 /// Rows of the command shown before the rest is left to Ctrl+O.
 const MAX_COMMAND_ROWS: usize = 6;
@@ -38,7 +46,7 @@ const OPTIONS: [&str; 6] = [
 /// Lay out the band in `max_rows` rows. When they do not suffice the options and
 /// the command stay, and the heading goes.
 fn band_lines(
-    title: Option<&str>,
+    heading: &str,
     command: &[String],
     text_width: usize,
     max_rows: u16,
@@ -65,12 +73,8 @@ fn band_lines(
         lines.push(Line::default());
     }
     if has_heading {
-        let heading = match title {
-            Some(title) => format!("Permission required: {title}"),
-            None => "Permission required:".to_owned(),
-        };
         lines.push(Line::styled(
-            truncate_single_line(&heading, text_width),
+            truncate_single_line(heading, text_width),
             key_style.bold(),
         ));
     }
@@ -94,6 +98,23 @@ fn band_lines(
     lines
 }
 
+/// Who asks, for what, and how many more are waiting behind this request.
+fn heading(request: &PermissionRequest, waiting: usize) -> String {
+    let mut heading = match &request.subagent {
+        Some(name) => format!("Permission required for {name}"),
+        None => "Permission required".to_owned(),
+    };
+    if waiting > 0 {
+        heading.push_str(&format!(" (+{waiting} waiting)"));
+    }
+    heading.push(':');
+    if let Some(title) = &request.title {
+        heading.push(' ');
+        heading.push_str(title);
+    }
+    heading
+}
+
 /// The options on as many lines as they need, never cut in the middle.
 fn wrap_options(width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -110,10 +131,14 @@ fn wrap_options(width: usize) -> Vec<String> {
 }
 
 /// Focused while a tool-authorization request is pending, so `1`/`0` answer
-/// the request instead of typing into the prompt editor.
+/// the request instead of typing into the prompt editor. Several agents can ask
+/// at once; their requests are shown one after the other.
 pub struct PermissionPrompt {
-    request: Option<PermissionRequest>,
-    /// The request's command wrapped at a width. The screen is drawn many times
+    /// The one in front is on the screen.
+    requests: VecDeque<PermissionRequest>,
+    /// Keys before this moment were not meant for the shown request.
+    answerable_from: Instant,
+    /// The shown request's command wrapped at a width. The screen is drawn many times
     /// a second while the prompt is open, and a command can be very long.
     wrapped: RefCell<Option<(usize, Vec<String>)>>,
 }
@@ -121,13 +146,45 @@ pub struct PermissionPrompt {
 impl PermissionPrompt {
     pub fn new() -> Self {
         Self {
-            request: None,
+            requests: VecDeque::new(),
+            answerable_from: Instant::now(),
             wrapped: RefCell::new(None),
         }
     }
 
+    /// Whether there is a request to answer.
+    pub fn is_open(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
+    /// Show `request`, after the ones that came before it.
+    pub fn push(&mut self, request: PermissionRequest) {
+        let reading_time = match request.subagent {
+            Some(_) => MIN_READING_TIME,
+            None => Duration::ZERO,
+        };
+        self.requests.push_back(request);
+        if self.requests.len() == 1 {
+            self.front_changed(reading_time);
+        }
+    }
+
+    /// Drop a request that needs no answer any more.
+    pub fn settle(&mut self, id: u64) {
+        let was_shown = self.requests.front().is_some_and(|front| front.id == id);
+        self.requests.retain(|request| request.id != id);
+        if was_shown {
+            self.front_changed(MIN_READING_TIME);
+        }
+    }
+
+    fn front_changed(&mut self, reading_time: Duration) {
+        self.answerable_from = Instant::now() + reading_time;
+        self.wrapped.replace(None);
+    }
+
     fn lines(&self, width: u16, max_rows: u16) -> Vec<Line<'static>> {
-        let Some(request) = &self.request else {
+        let Some(request) = self.requests.front() else {
             return Vec::new();
         };
         let text_width = usize::from(width.saturating_sub(BAND_PADDING * 2)).max(1);
@@ -138,7 +195,8 @@ impl PermissionPrompt {
             *wrapped = Some((text_width, wrap_text(&command, text_width)));
         }
         let command = wrapped.as_ref().map_or(&[][..], |(_, lines)| lines);
-        band_lines(request.title.as_deref(), command, text_width, max_rows)
+        let heading = heading(request, self.requests.len() - 1);
+        band_lines(&heading, command, text_width, max_rows)
     }
 
     /// Rows the band needs, at most `max_rows` unless the options alone take
@@ -146,11 +204,17 @@ impl PermissionPrompt {
     pub fn rows(&self, width: u16, max_rows: u16) -> u16 {
         u16::try_from(self.lines(width, max_rows).len()).unwrap_or(u16::MAX)
     }
+}
 
-    /// Show a pending request; the band renders and takes focus.
-    pub fn show(&mut self, request: PermissionRequest) {
-        self.request = Some(request);
-        self.wrapped.replace(None);
+fn answer_of(key: KeyCode) -> Option<Answer> {
+    match key {
+        KeyCode::Char('1') => Some(Answer::Allowed),
+        KeyCode::Char('2') => Some(Answer::AllowedSession),
+        KeyCode::Char('3') => Some(Answer::AllowedAlways),
+        KeyCode::Char('8') => Some(Answer::Denied),
+        KeyCode::Char('9') => Some(Answer::DeniedSession),
+        KeyCode::Char('0') => Some(Answer::Stop),
+        _ => None,
     }
 }
 
@@ -160,7 +224,7 @@ impl Component<AlanAction> for PermissionPrompt {
         action: &AlanAction,
         cx: &mut Context<'_, Self, AlanAction>,
     ) -> ActionStatus {
-        let Some(_) = self.request else {
+        let Some(id) = self.requests.front().map(|request| request.id) else {
             return ActionStatus::Continue;
         };
 
@@ -169,33 +233,37 @@ impl Component<AlanAction> for PermissionPrompt {
             return ActionStatus::Continue;
         }
 
-        let AlanAction::Raw(Event::Key(key)) = action else {
+        let answer = match action {
+            // Ctrl+C stops the run, as it does without a prompt.
+            AlanAction::Quit => Some(Answer::Stop),
+            AlanAction::Raw(Event::Key(key))
+                if key.kind == KeyEventKind::Press && Instant::now() >= self.answerable_from =>
+            {
+                answer_of(key.code)
+            }
+            _ => None,
+        };
+        let Some(answer) = answer else {
             return ActionStatus::Handled;
         };
 
-        if key.kind != KeyEventKind::Press {
-            return ActionStatus::Handled;
+        if answer == Answer::Stop {
+            // Every agent is stopped, so nobody waits for the others.
+            self.requests.clear();
+        } else {
+            self.settle(id);
         }
-
-        let decision = match key.code {
-            KeyCode::Char('1') => Answer::Allowed,
-            KeyCode::Char('2') => Answer::AllowedSession,
-            KeyCode::Char('3') => Answer::AllowedAlways,
-            KeyCode::Char('8') => Answer::Denied,
-            KeyCode::Char('9') => Answer::DeniedSession,
-            KeyCode::Char('0') => Answer::Stop,
-            _ => return ActionStatus::Handled,
-        };
-
-        self.request = None;
-        cx.dispatch_parent(&AlanAction::PermissionAnswered(decision));
-        cx.drop_focus();
+        cx.dispatch_parent(&AlanAction::PermissionAnswered(id, answer));
+        if !self.is_open() {
+            cx.drop_focus();
+        }
+        cx.notify();
 
         ActionStatus::Handled
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, _cx: &RenderContext<'_, '_, AlanAction>) {
-        if self.request.is_none() {
+        if !self.is_open() {
             return;
         }
         let lines = self.lines(area.width, area.height);
@@ -217,6 +285,7 @@ mod tests {
     fn request(title: Option<&str>, command: &str) -> PermissionRequest {
         PermissionRequest {
             id: 1,
+            subagent: None,
             name: "bash".into(),
             title: title.map(str::to_owned),
             arguments: json!({"command": command, "kind": "write"}).to_string(),
@@ -225,7 +294,7 @@ mod tests {
 
     fn prompt(request: &PermissionRequest) -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
-        prompt.show(request.clone());
+        prompt.push(request.clone());
         prompt
     }
 
@@ -342,11 +411,74 @@ mod tests {
         assert_eq!(shown(&prompt, 100), "$ first command");
         assert_eq!(shown(&prompt, 16), "$ first ");
 
-        prompt.show(request(None, "second command"));
+        prompt.settle(1);
+        prompt.push(request(None, "second command"));
         assert_eq!(shown(&prompt, 16), "$ second");
     }
 
-    /// The band is measured before it is drawn into the rows it asked for.
+    fn from_subagent(id: u64, name: &str, command: &str) -> PermissionRequest {
+        PermissionRequest {
+            id,
+            subagent: Some(name.into()),
+            ..request(Some("a title"), command)
+        }
+    }
+
+    #[test]
+    fn requests_are_shown_one_after_the_other() {
+        let mut prompt = PermissionPrompt::new();
+        for (id, name) in [(1, "scout"), (2, "fixer"), (3, "tester")] {
+            prompt.push(from_subagent(id, name, &format!("run {name}")));
+        }
+        let shown = |prompt: &PermissionPrompt| {
+            let lines = prompt.lines(100, PLENTY);
+            [lines[1].to_string(), lines[2].to_string()]
+        };
+
+        assert_eq!(
+            shown(&prompt),
+            [
+                "Permission required for scout (+2 waiting): a title",
+                "$ run scout"
+            ]
+        );
+        // One that settles behind the shown one only changes the count.
+        prompt.settle(2);
+        assert_eq!(
+            shown(&prompt),
+            [
+                "Permission required for scout (+1 waiting): a title",
+                "$ run scout"
+            ]
+        );
+        prompt.settle(1);
+        assert_eq!(
+            shown(&prompt),
+            ["Permission required for tester: a title", "$ run tester"]
+        );
+        prompt.settle(3);
+        assert!(!prompt.is_open());
+        assert_eq!(prompt.rows(100, PLENTY), 0);
+    }
+
+    #[test]
+    fn a_request_nobody_expected_cannot_be_answered_at_once() {
+        let mut prompt = PermissionPrompt::new();
+        let is_answerable = |prompt: &PermissionPrompt| Instant::now() >= prompt.answerable_from;
+
+        // The main agent's own request comes when the user waits for it.
+        prompt.push(request(None, "ls"));
+        assert!(is_answerable(&prompt));
+        prompt.push(from_subagent(2, "scout", "ls"));
+        assert!(is_answerable(&prompt), "the first is still shown");
+
+        prompt.settle(1);
+        assert!(!is_answerable(&prompt), "the second took its place");
+        prompt.settle(2);
+        prompt.push(from_subagent(3, "scout", "ls"));
+        assert!(!is_answerable(&prompt));
+    }
+
     #[test]
     fn drawing_in_the_measured_rows_gives_the_same_band() {
         for lines in 1..=9 {

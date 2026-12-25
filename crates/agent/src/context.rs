@@ -1,4 +1,5 @@
-use crate::AgentTool;
+use crate::subagent::is_subagent_tool;
+use crate::{AgentTool, SubagentReport};
 use llm::{ContentPart, LlmResponse, Message, ToolCall, Usage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,7 +16,9 @@ pub enum AgentMessage {
         content: String,
         content_parts: Vec<ContentPart>,
     },
+    SubagentReport(SubagentReport),
 }
+
 /// Serde representation of [`AgentMessage`].
 ///
 /// Tagged explicitly with `kind` so the on-disk format does not depend on
@@ -25,6 +28,7 @@ pub enum AgentMessage {
 /// {"kind":"user","content":"hello"}
 /// {"kind":"assistant","response":{...}}
 /// {"kind":"tool_result","tool_call_id":"call-1","content":"..."}
+/// {"kind":"subagent_report","report":{...}}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -42,6 +46,9 @@ enum SessionMessage {
         content: String,
         #[serde(default)]
         content_parts: Vec<ContentPart>,
+    },
+    SubagentReport {
+        report: SubagentReport,
     },
 }
 
@@ -64,6 +71,9 @@ impl From<&AgentMessage> for SessionMessage {
                 content: content.clone(),
                 content_parts: content_parts.clone(),
             },
+            AgentMessage::SubagentReport(report) => Self::SubagentReport {
+                report: report.clone(),
+            },
         }
     }
 }
@@ -85,6 +95,7 @@ impl From<SessionMessage> for AgentMessage {
                 content,
                 content_parts,
             },
+            SessionMessage::SubagentReport { report } => Self::SubagentReport(report),
         }
     }
 }
@@ -174,6 +185,7 @@ impl AgentMessage {
                     Message::tool_result_with_parts(content_parts.clone(), tool_call_id)
                 }
             }
+            Self::SubagentReport(report) => Message::user(report.to_prompt()),
         }
     }
 }
@@ -189,19 +201,16 @@ pub struct AgentContext {
 
 impl AgentContext {
     pub fn new(system_prompt: Option<String>, tools: Vec<AgentTool>) -> Self {
-        let mut tool_indexes = HashMap::with_capacity(tools.len());
-        for (index, tool) in tools.iter().enumerate() {
-            tool_indexes.entry(tool.id().to_owned()).or_insert(index);
-        }
-
-        Self {
+        let mut context = Self {
             system_prompt,
             messages: Vec::new(),
             usage: Usage::default(),
             base_tool_count: tools.len(),
             tools,
-            tool_indexes,
-        }
+            tool_indexes: HashMap::new(),
+        };
+        context.index_tools();
+        context
     }
 
     pub(crate) fn replace_model_tools(&mut self, tools: Vec<AgentTool>) {
@@ -212,6 +221,18 @@ impl AgentContext {
                 self.tools.push(tool);
             }
         }
+        self.index_tools();
+    }
+
+    /// Put `tools` in place of the subagent tools of the previous run. They stay
+    /// last, so the tools before them keep their place in the prompt cache.
+    pub(crate) fn replace_subagent_tools(&mut self, tools: Vec<AgentTool>) {
+        self.tools.retain(|tool| !is_subagent_tool(tool.id()));
+        self.tools.extend(tools);
+        self.index_tools();
+    }
+
+    fn index_tools(&mut self) {
         self.tool_indexes.clear();
         for (index, tool) in self.tools.iter().enumerate() {
             self.tool_indexes

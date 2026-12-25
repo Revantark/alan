@@ -113,6 +113,14 @@ impl StatusStyle {
                 label: format!("  {} thinking", dot(policy)),
                 style: Style::default().italic().fg(Color::Yellow),
             },
+            Activity::WaitingForSubagents(count) => StatusStyle {
+                label: format!(
+                    "  {} waiting for {count} subagent{}",
+                    dot(policy),
+                    if *count == 1 { "" } else { "s" }
+                ),
+                style: Style::default().italic().fg(Color::Yellow),
+            },
             Activity::Idle => StatusStyle {
                 label: format!("  {} idle", dot(policy)),
                 style: Style::default().fg(Color::Green),

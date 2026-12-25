@@ -13,6 +13,7 @@ pub mod profile;
 pub mod settings;
 pub mod skills;
 pub mod store;
+pub mod subagents;
 pub mod tool_display;
 pub mod tool_selection;
 pub mod update;

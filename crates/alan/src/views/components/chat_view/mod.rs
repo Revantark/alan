@@ -3,7 +3,8 @@
 //! `ChatView` owns the agent stream, the model/provider state, and the
 //! prompt editor. Sub-modules handle session lifecycle ([`session`]),
 //! model/provider management ([`models`]), profiles ([`profiles`]),
-//! attachments ([`attachments`]), and steering ([`steering`]).
+//! attachments ([`attachments`]), steering ([`steering`]), and subagents
+//! ([`subagents`], [`subagent_models`]).
 
 mod attachments;
 mod models;
@@ -11,12 +12,12 @@ mod permissions;
 mod profiles;
 mod session;
 mod steering;
+mod subagent_models;
+mod subagents;
 
 use crate::core::chat::ChatController;
 use crate::core::custom_providers::{self, CustomProviderStore};
-use crate::core::permissions::PermissionHandler;
-use crate::core::permissions::PermissionRequest;
-use crate::core::permissions::{Answer, Policy, ToolPolicy};
+use crate::core::permissions::{Answer, PermissionEvent, PermissionHandler, Policy, ToolPolicy};
 use crate::core::settings::{self, PatchSettings, SettingsStore};
 use crate::core::skills;
 use crate::core::{Activity, Entry};
@@ -60,9 +61,8 @@ pub struct ChatView {
     chat: Option<Entity<ChatHistory>>,
     status: Option<Entity<Status>>,
     editor: Option<Entity<PromptEditor>>,
-    /// Pending tool-authorization request, if any. While set, the
-    /// permission band is shown and focused; `1`/`0` answer it.
-    pending_permission: Option<PermissionRequest>,
+    /// Holds the pending tool-authorization requests. While there is one, its
+    /// band is shown and focused.
     permission: Option<Entity<permissions::PermissionPrompt>>,
 
     providers: Arc<ProviderRegistry>,
@@ -74,8 +74,9 @@ pub struct ChatView {
     model_subscription: Option<alan_tui::Subscription>,
     /// Subscription to the in-flight agent stream. Dropping it cancels the run.
     prompt: Option<Subscription>,
-    /// Fixed-rate repaint ticker, alive only while the agent is streaming.
-    /// Keeps render cadence independent of the token rate.
+    /// Fixed-rate repaint ticker, alive only while an agent is working. Keeps
+    /// render cadence independent of the token rate. After a stop it goes on
+    /// until the last subagent has stopped too.
     stream_repaint: Option<Subscription>,
     skills: Vec<agent::Skill>,
     skill_roots: Vec<PathBuf>,
@@ -95,7 +96,6 @@ impl ChatView {
             chat: None,
             status: None,
             editor: None,
-            pending_permission: None,
             permission: None,
             providers,
             credentials,
@@ -159,21 +159,9 @@ impl ChatView {
         cx.dispatch(chat, action)
     }
 
-    /// Current activity, projected from the controller for the status band.
-    fn activity(&self) -> Activity {
-        if self.controller.is_busy() {
-            Activity::Thinking
-        } else if let Some(label) = self.controller.loading() {
-            Activity::Loading(label.to_owned())
-        } else {
-            Activity::Idle
-        }
-    }
-
     fn sync_status(&mut self, cx: &mut Context<'_, Self, AlanAction>) {
-        let activity = self.activity();
         if let Some(status) = self.status {
-            let loading = matches!(activity, Activity::Loading(_));
+            let loading = matches!(self.controller.activity(0), Activity::Loading(_));
             cx.dispatch(status, &AlanAction::SetLoadingDots(loading));
         }
         cx.notify();
@@ -184,30 +172,12 @@ impl ChatView {
         action: &AlanAction,
         cx: &mut Context<'_, Self, AlanAction>,
     ) -> bool {
-        let Some(request) = self.pending_permission.as_ref() else {
+        let AlanAction::PermissionAnswered(id, answer) = action else {
             return false;
         };
+        self.permission_handler.respond(*id, answer.clone());
 
-        let AlanAction::PermissionAnswered(decision) = action else {
-            return false;
-        };
-
-        let request_id = request.id;
-        let handler = self.permission_handler.clone();
-
-        let decision = decision.clone();
-        let is_stop = decision == Answer::Stop;
-        self.pending_permission = None;
-
-        cx.spawn(
-            async move {
-                handler.respond(request_id, decision).await;
-                Ok(())
-            },
-            |_, _, _| {},
-        );
-
-        if is_stop && self.controller.is_busy() {
+        if *answer == Answer::Stop && self.controller.is_busy() {
             self.stop_stream();
         }
 
@@ -226,7 +196,6 @@ impl ChatView {
 
     fn stop_stream(&mut self) {
         self.prompt = None;
-        self.stream_repaint = None;
         self.controller.finish_stream();
     }
 
@@ -260,6 +229,9 @@ impl ChatView {
                 Cmd::New => session::start_new_session(self, cx),
                 Cmd::Models => models::open_models_picker(self, cx),
                 Cmd::Provider => models::handle_provider_command(self, &submission.text, cx),
+                Cmd::Subagents => {
+                    subagent_models::handle_subagents_command(self, &submission.text, cx);
+                }
                 Cmd::Profile => profiles::handle_profile_command(self, &submission.text, cx),
                 Cmd::Quit => cx.quit(),
             }
@@ -308,9 +280,10 @@ impl ChatView {
         self.stream_repaint = Some(cx.subscribe_stream(
             stream_repaint_ticks(),
             |event, view, cx| {
-                if matches!(event, SubscriptionEvent::Closed) || !view.controller.is_busy() {
+                let is_working =
+                    view.controller.is_busy() || !view.controller.running_subagents().is_empty();
+                if matches!(event, SubscriptionEvent::Closed) || !is_working {
                     view.stream_repaint = None;
-                    return;
                 }
                 cx.notify();
             },
@@ -368,14 +341,8 @@ impl ChatView {
         self.permission_subscription = Some(cx.subscribe_stream(
             self.permission_handler.subscribe(),
             |event, view, cx| match event {
-                SubscriptionEvent::Item(request) => {
-                    view.pending_permission = Some(request.clone());
-
-                    if let Some(prompt) = view.permission {
-                        cx.update(prompt, |prompt| prompt.show(request.clone()));
-                        cx.focus_entity(prompt);
-                    }
-
+                SubscriptionEvent::Item(event) => {
+                    view.apply_permission_event(event, cx);
                     cx.notify();
                 }
                 SubscriptionEvent::Closed => {
@@ -383,6 +350,33 @@ impl ChatView {
                 }
             },
         ));
+    }
+
+    fn apply_permission_event(
+        &mut self,
+        event: PermissionEvent,
+        cx: &mut Context<'_, Self, AlanAction>,
+    ) {
+        let Some(prompt) = self.permission else {
+            return;
+        };
+        let was_open = self.is_asking(cx);
+        cx.update(prompt, |prompt| match event {
+            PermissionEvent::Requested(request) => prompt.push(request),
+            PermissionEvent::Settled(id) => prompt.settle(id),
+        });
+        match (was_open, self.is_asking(cx)) {
+            (false, true) => cx.focus_entity(prompt),
+            (true, false) => cx.drop_focus(),
+            _ => {}
+        }
+    }
+
+    /// Whether a permission request waits for the user.
+    fn is_asking(&self, cx: &Context<'_, Self, AlanAction>) -> bool {
+        self.permission
+            .and_then(|prompt| cx.read(prompt, |prompt| prompt.is_open()))
+            .unwrap_or(false)
     }
 }
 
@@ -499,6 +493,7 @@ impl Component<AlanAction> for ChatView {
         let editor_rows = cx.read(editor, |e| e.rows(editor_width)).unwrap_or(1);
         let attachment_height = cx.read(editor, |e| e.attachment_height()).unwrap_or(0);
         let steer_text = self.controller.steering().map(str::to_owned);
+        let running = self.controller.running_subagents();
 
         let steer_height = if steer_text.is_some() {
             steering::STEER_BAND_HEIGHT
@@ -506,8 +501,8 @@ impl Component<AlanAction> for ChatView {
             0
         };
 
-        // What the band may use: everything but the other bands and one row of
-        // chat.
+        // What the permission band may use: everything but the other bands and one
+        // row of chat. The subagents get what it leaves.
         let permission_room = area.height.saturating_sub(
             1 + steer_height
                 + attachment_height
@@ -518,12 +513,14 @@ impl Component<AlanAction> for ChatView {
         );
         let permission_height = self
             .permission
-            .filter(|_| self.pending_permission.is_some())
             .and_then(|prompt| cx.read(prompt, |p| p.rows(area.width, permission_room)))
             .unwrap_or(0);
+        let subagents_height = subagents::band_height(running.len(), area.height)
+            .min(permission_room.saturating_sub(permission_height));
 
         let [
             chat_area,
+            subagents_area,
             steer_area,
             permission_area,
             attachment_area,
@@ -533,6 +530,7 @@ impl Component<AlanAction> for ChatView {
             _bottom_pad,
         ] = Layout::vertical([
             Constraint::Min(1),
+            Constraint::Length(subagents_height),
             Constraint::Length(steer_height),
             Constraint::Length(permission_height),
             Constraint::Length(attachment_height),
@@ -545,11 +543,11 @@ impl Component<AlanAction> for ChatView {
 
         cx.render_with_state(chat, frame, chat_area, &self.controller);
 
+        subagents::render_subagents(frame, subagents_area, &running);
+
         steering::render_steering(frame, steer_area, steer_text.as_deref());
 
-        if self.pending_permission.is_some()
-            && let Some(prompt) = self.permission
-        {
+        if let Some(prompt) = self.permission {
             cx.render_entity(prompt, frame, permission_area);
         }
 
@@ -567,7 +565,7 @@ impl Component<AlanAction> for ChatView {
         );
 
         let inputs = StatusInputs {
-            activity: self.activity(),
+            activity: self.controller.activity(running.len()),
             mode: self.controller.mode(),
             policy: self.policy.policy(),
             usage: self.controller.usage(),
@@ -645,7 +643,6 @@ fn handle_agent_stream_event(
         }
     }
     if !view.controller.is_busy() {
-        view.stream_repaint = None;
         cx.notify();
     }
 }
