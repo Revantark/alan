@@ -147,7 +147,7 @@ impl AgentMessage {
             Self::Assistant(message) => {
                 let text = message.text();
                 let calls: Vec<ToolCall> = message.tool_calls().cloned().collect();
-                if calls.is_empty() {
+                let turn = if calls.is_empty() {
                     Message::assistant_with_reasoning(
                         (!text.is_empty()).then_some(text),
                         message.reasoning.clone(),
@@ -160,7 +160,8 @@ impl AgentMessage {
                         message.reasoning.clone(),
                         message.reasoning_details.clone(),
                     )
-                }
+                };
+                turn.with_output_items(message.output_items.clone())
             }
             Self::ToolResult {
                 tool_call_id,
@@ -245,6 +246,7 @@ mod tests {
             model: None,
             reasoning: None,
             reasoning_details: Vec::new(),
+            output_items: Vec::new(),
         };
 
         let message = AgentMessage::Assistant(assistant).to_llm();
@@ -254,5 +256,26 @@ mod tests {
             Message::assistant_with_reasoning(Some("hello".into()), None, Vec::new())
         );
         assert!(message.tool_calls.is_none());
+    }
+
+    #[test]
+    fn assistant_messages_carry_their_output_items() {
+        let items = vec![serde_json::json!({"type": "message", "id": "msg_1"})];
+        let call = ContentBlock::ToolCall(ToolCall::default());
+        for content in [ContentBlock::Text("hello".into()), call] {
+            let assistant = LlmResponse {
+                content: vec![content],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                model: None,
+                reasoning: None,
+                reasoning_details: Vec::new(),
+                output_items: items.clone(),
+            };
+
+            let message = AgentMessage::Assistant(assistant).to_llm();
+
+            assert_eq!(message.output_items.as_ref(), Some(&items));
+        }
     }
 }

@@ -43,6 +43,7 @@ impl ZaiProvider {
                     output_cost_per_token: 0.50,
                 }),
                 context_length: Some(1000000),
+                reasoning: None,
             },
             ModelInfo {
                 provider: ProviderId::new("zai"),
@@ -53,6 +54,7 @@ impl ZaiProvider {
                     output_cost_per_token: 4.4,
                 }),
                 context_length: Some(1000000),
+                reasoning: None,
             },
             ModelInfo {
                 provider: ProviderId::new("zai"),
@@ -63,6 +65,7 @@ impl ZaiProvider {
                     output_cost_per_token: 4.4,
                 }),
                 context_length: Some(1000000),
+                reasoning: None,
             },
             ModelInfo {
                 provider: ProviderId::new("zai"),
@@ -73,6 +76,7 @@ impl ZaiProvider {
                     output_cost_per_token: 0.0,
                 }),
                 context_length: Some(200000),
+                reasoning: None,
             },
             ModelInfo {
                 provider: ProviderId::new("zai"),
@@ -83,6 +87,7 @@ impl ZaiProvider {
                     output_cost_per_token: 0.0,
                 }),
                 context_length: Some(200000),
+                reasoning: None,
             },
         ])
     }

@@ -278,6 +278,7 @@ fn parse_catalog(
                 name: id.to_owned(),
                 pricing: None,
                 context_length: context_length(entry),
+                reasoning: None,
             })
         })
         .collect();

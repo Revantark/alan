@@ -3,7 +3,7 @@
 use super::action::ImageAttachment;
 
 use agent::{Agent, AgentEvent, AgentMessage, AgentStream};
-use llm::{ReasoningEffort, Usage};
+use llm::{ReasoningEffort, StopReason, Usage};
 use providers::{AuthError, ModelError};
 use std::sync::Arc;
 
@@ -37,6 +37,24 @@ pub enum Entry {
         status: ToolStatus,
     },
     Error(String),
+}
+
+const REFUSED_NOTICE: &str = "The model declined to answer, or a content filter stopped it.";
+
+const CUT_OFF_NOTICE: &str =
+    "The answer was cut off because the model reached a limit. Ask it to continue.";
+
+/// What to tell the user when `response` ended a turn without being a whole
+/// answer. A response with tool calls did not end the turn.
+fn stop_notice(response: &llm::LlmResponse) -> Option<&'static str> {
+    if response.tool_calls().next().is_some() {
+        return None;
+    }
+    match response.stop_reason {
+        StopReason::ContentFilter => Some(REFUSED_NOTICE),
+        StopReason::Length => Some(CUT_OFF_NOTICE),
+        StopReason::Stop | StopReason::ToolUse | StopReason::Error | StopReason::Aborted => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +157,9 @@ impl ChatController {
                             output: String::new(),
                             status: ToolStatus::Completed,
                         });
+                    }
+                    if let Some(notice) = stop_notice(&response) {
+                        self.entries.push(Entry::Error(notice.into()));
                     }
                 }
                 agent::AgentMessage::ToolResult {
@@ -381,8 +402,13 @@ impl ChatController {
                     self.usage = usage;
                     changed = true;
                 }
-                AgentEvent::Finished { usage, .. } => {
-                    Self::ensure_response_entry(&mut self.entries);
+                AgentEvent::Finished { usage, response } => {
+                    match stop_notice(&response) {
+                        Some(notice) => self.entries.push(Entry::Error(notice.into())),
+                        None => {
+                            Self::ensure_response_entry(&mut self.entries);
+                        }
+                    }
                     self.usage = usage;
                     self.busy = false;
                     changed = true;
@@ -537,6 +563,7 @@ mod tests {
                 name: "Test".into(),
                 pricing: None,
                 context_length: None,
+                reasoning: None,
             }])
             .with_api(std::sync::Arc::new(FakeApi))
             .build()
@@ -846,6 +873,73 @@ mod tests {
         assert_eq!(controller.revision(), revision);
     }
 
+    fn stopped_response(text: &str, stop_reason: llm::StopReason) -> llm::LlmResponse {
+        llm::LlmResponse {
+            stop_reason,
+            ..llm::LlmResponse::from_message(llm::Message::assistant_with_reasoning(
+                Some(text.into()),
+                None,
+                Vec::new(),
+            ))
+        }
+    }
+
+    /// A refused or cut off answer must not look finished, neither live nor
+    /// in a resumed session.
+    #[tokio::test]
+    async fn an_answer_that_was_refused_or_cut_off_says_so() {
+        for (text, stop_reason, notice) in [
+            (
+                "I can't help.",
+                llm::StopReason::ContentFilter,
+                REFUSED_NOTICE,
+            ),
+            ("", llm::StopReason::ContentFilter, REFUSED_NOTICE),
+            ("Half an ans", llm::StopReason::Length, CUT_OFF_NOTICE),
+        ] {
+            let mut expected = vec![Entry::Prompt("hi".into())];
+            if !text.is_empty() {
+                expected.push(Entry::Response(text.into()));
+            }
+            expected.push(Entry::Error(notice.into()));
+            let response = stopped_response(text, stop_reason);
+
+            let mut live = make_controller("m");
+            let _stream = live.submit("hi".into(), Vec::new(), Vec::new()).unwrap();
+            live.apply_event(Ok(AgentEvent::TextDelta(text.into())));
+            live.apply_event(Ok(AgentEvent::Finished {
+                usage: Usage::default(),
+                response: Box::new(response.clone()),
+            }));
+            assert_eq!(live.entries(), expected);
+            assert!(!live.is_busy());
+
+            let mut resumed = make_controller("m");
+            resumed.apply_restored(
+                vec![AgentMessage::user("hi"), AgentMessage::Assistant(response)],
+                Usage::default(),
+                "m".into(),
+                None,
+            );
+            assert_eq!(resumed.entries(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_answer_has_no_notice() {
+        let mut controller = make_controller("m");
+        controller.apply_event(Ok(AgentEvent::Finished {
+            usage: Usage::default(),
+            response: Box::new(stopped_response("Done.", llm::StopReason::Stop)),
+        }));
+        assert!(
+            !controller
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, Entry::Error(_)))
+        );
+    }
+
     #[tokio::test]
     async fn steering_autosubmits_when_unconsumed_and_is_discarded_otherwise() {
         // Unconsumed at run end -> take_steering returns it for auto-submit.
@@ -865,6 +959,7 @@ mod tests {
                 tool_call_id: None,
                 reasoning: None,
                 reasoning_details: None,
+                output_items: None,
             })),
         }));
         let steer = controller.take_steering().expect("the steer is pending");
@@ -895,6 +990,7 @@ mod tests {
                 tool_call_id: None,
                 reasoning: None,
                 reasoning_details: None,
+                output_items: None,
             })),
         }));
         assert!(controller.take_steering().is_none());

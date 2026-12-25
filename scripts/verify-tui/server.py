@@ -32,6 +32,11 @@ def wait(seconds):
     return {"wait": seconds}
 
 
+def stop(reason):
+    """End the round with this finish reason."""
+    return {"stop": reason}
+
+
 FAIL = {"fail": True}
 
 SLOW = "sleep 0.5; "
@@ -182,6 +187,11 @@ SCENARIOS = {
         [text("Two hundred calls.")],
     ],
     "breaks": [[bash("working so far", "echo ok")], [FAIL]],
+    "refused": [[stop("content_filter")]],
+    "cutoff": [
+        [bash("looking around", "echo ok")],
+        [text("Half an ans"), stop("length")],
+    ],
 }
 
 
@@ -250,9 +260,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _stream(self, steps):
         tools = 0
+        reason = None
         for step in steps:
             if "wait" in step:
                 time.sleep(step["wait"])
+            elif "stop" in step:
+                reason = step["stop"]
             elif "tool" in step:
                 call = {
                     "index": tools,
@@ -268,7 +281,7 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 self._send(step)
             time.sleep(0.05)
-        self._send({}, "tool_calls" if tools else "stop")
+        self._send({}, reason or ("tool_calls" if tools else "stop"))
         self.wfile.write(b"data: [DONE]\n\n")
 
     def _send(self, delta, finish_reason=None):

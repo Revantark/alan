@@ -201,6 +201,11 @@ Keep UI simple. Avoid borders, unnecessary widgets, and premature abstraction.
 
 `Agent::builder(model).build()` creates agent with no system prompt, skills, or tools.
 
+Responses turns keep their raw `output_items`, which `apis::responses::replay`
+sends back in order; it rebuilds a turn whose items are missing or incomplete.
+OpenRouter gets them verbatim, other providers in a portable form without ids and
+hosted tool results, because a session can switch provider.
+
 When converting assistant messages to LLM messages, omit `tool_calls` when list empty. OpenAI-compatible APIs reject `"tool_calls": []`.
 
 ## Skills

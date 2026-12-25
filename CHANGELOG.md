@@ -10,14 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Ctrl+O` lists the tool calls with their commands and output, and closes them again.
+- The chat says when an answer was refused or cut off, for every provider, and shows the text of a refusal. Both used to look like a finished or empty answer.
+- `/effort` says when the model gets another level than the one chosen, for example because it cannot turn reasoning off.
 
 ### Changed
 
 - Tool calls no longer fill the chat with blocks. One line says what the current call is for, and becomes "Ran X tools" when the agent moves on; a single call keeps its sentence. The model writes the sentence through a `call_title` argument that the `agent` crate adds to every function tool and removes before the call is authorized or run.
 - `AgentEvent::ToolCallStarted` carries the `title`, and `ToolPermissionManager::authorize` receives it next to the call.
+- Responses providers get each earlier turn back in the order it was received, with the `phase` of its messages, instead of all reasoning, one merged text and then the calls. OpenRouter also gets its hosted web results back. Sessions store the raw output items for this in `LlmResponse::output_items`, so their files grow a bit; older sessions still load.
+- `ModelInfo` has a `reasoning` field with the levels a model accepts, filled from OpenRouter's catalog.
 
 ### Fixed
 
+- OpenRouter receives the chosen reasoning effort again. Since 0.1.10, `xhigh` and `max` were sent as `high`, and `none` was not sent, so models that reason by default kept doing so. A level the model does not offer becomes the nearest one it does.
+- Responses usage includes cache-write tokens, and stream errors show their code and OpenRouter's error type.
 - The permission prompt shows the command it asks about instead of only the tool name, including the content of a write and the change of an edit. Characters the terminal would drop are spelled out. Its options wrap instead of running off terminals narrower than 91 columns.
 - Text with emoji that are drawn wider than their characters add up to no longer runs off the edge of the chat.
 - Resumed sessions show the assistant's text before the tool calls that followed it, as in the live session.

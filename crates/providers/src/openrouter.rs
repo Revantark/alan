@@ -1,17 +1,17 @@
 use crate::{
     ApiId, ApiKeyAuth, Auth, AuthError, AuthResolver, CredentialAuth, ModelInfo, ModelPricing,
-    Provider, ProviderError, ProviderId,
+    Provider, ProviderError, ProviderId, ReasoningSupport,
 };
 use async_trait::async_trait;
 use llm::apis::chat_completions::{BaseRequest, BaseResponse, WireUsage, decode_stream_response};
 use llm::apis::responses::{BaseRequest as ResponsesBaseRequest, ResponsesDecoder, decode_usage};
 use llm::{
     ChatCompletionsApi, CodecChunk, HttpClient, LlmApi, LlmApiCodec, LlmError, LlmRequest,
-    OpenRouterOptions, ResponsesApi,
+    OpenRouterOptions, ReasoningEffort, ResponsesApi,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tools::{Capability, ProviderTool};
 
 const BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -20,8 +20,11 @@ const BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// routing and a sticky-session key.
 struct OpenRouterCodec;
 
-/// OpenRouter's `/responses` codec.
-struct OpenRouterResponsesCodec;
+/// OpenRouter's `/responses` codec. It shares the provider's catalog, which
+/// says what reasoning effort each model accepts.
+struct OpenRouterResponsesCodec {
+    models: Arc<RwLock<Vec<ModelInfo>>>,
+}
 
 /// OpenRouter routing options, attached to a request's extensions by the
 /// application.
@@ -144,6 +147,23 @@ impl OpenRouterCodec {
     }
 }
 
+impl OpenRouterResponsesCodec {
+    /// The effort to send for `wanted`. A model the catalog does not describe
+    /// gets the chosen level, but is not asked to stop reasoning: one that
+    /// cannot would reject the request.
+    fn effort(&self, model_id: &str, wanted: ReasoningEffort) -> Option<ReasoningEffort> {
+        let models = self.models.read().unwrap_or_else(|e| e.into_inner());
+        let support = models
+            .iter()
+            .find(|model| model.id == model_id)
+            .and_then(|model| model.reasoning.as_ref());
+        match support {
+            Some(support) => support.resolve(wanted),
+            None => (wanted != ReasoningEffort::None).then_some(wanted),
+        }
+    }
+}
+
 impl LlmApiCodec for OpenRouterResponsesCodec {
     fn request(&self, request: &LlmRequest<'_>) -> Result<String, LlmError> {
         let session_id = request
@@ -151,7 +171,8 @@ impl LlmApiCodec for OpenRouterResponsesCodec {
             .get::<llm::SessionId>()
             .map(|session| session.0.as_str());
         let wire = OpenRouterResponsesRequest {
-            base: ResponsesBaseRequest::new(request)?,
+            base: ResponsesBaseRequest::with_verbatim_history(request)?
+                .with_effort(self.effort(request.model_id, request.reasoning_effort)),
             provider: provider_block(request.extensions.get::<OpenRouterOptions>()),
             session_id,
             prompt_cache_key: session_id,
@@ -303,7 +324,10 @@ mod codec_tests {
             reasoning_effort: llm::ReasoningEffort::None,
             extensions,
         };
-        let body = OpenRouterResponsesCodec.request(&request).unwrap();
+        let codec = OpenRouterResponsesCodec {
+            models: Arc::default(),
+        };
+        let body = codec.request(&request).unwrap();
         (body, messages)
     }
 
@@ -351,6 +375,116 @@ mod codec_tests {
     }
 
     #[test]
+    fn responses_sends_earlier_output_back_verbatim() {
+        let items = vec![
+            serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "ENC", "signature": "SIG"}),
+            serde_json::json!({"type": "openrouter:web_search", "id": "ws_1", "status": "completed", "action": {"query": "alan"}}),
+            serde_json::json!({
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Found it.", "annotations": []}],
+            }),
+        ];
+        let messages =
+            [
+                Message::assistant_with_reasoning(Some("Found it.".into()), None, Vec::new())
+                    .with_output_items(items.clone()),
+            ];
+        let request = LlmRequest {
+            model_id: "model-a",
+            messages: &messages,
+            tools: &[],
+            options: &RequestOptions::default(),
+            credential: None,
+            reasoning_effort: llm::ReasoningEffort::Low,
+            extensions: Extensions::default(),
+        };
+        let codec = OpenRouterResponsesCodec {
+            models: Arc::default(),
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&codec.request(&request).unwrap()).unwrap();
+
+        assert_eq!(body["input"], serde_json::json!(items));
+    }
+
+    /// The effort on the wire when `wanted` is chosen for `model`, with a
+    /// catalog covering the shapes OpenRouter lists.
+    fn wire_effort(model: &str, wanted: llm::ReasoningEffort) -> Option<String> {
+        let catalog = r#"{"data":[
+            {"id":"open","name":"Open","reasoning":{"mandatory":false,"supported_efforts":["max","xhigh","high","medium","low","none"]}},
+            {"id":"sparse","name":"Sparse","reasoning":{"mandatory":false,"supported_efforts":["high","low","none"]}},
+            {"id":"always","name":"Always","reasoning":{"mandatory":true,"supported_efforts":["max","high","low"]}},
+            {"id":"always-unlisted","name":"Always, unlisted","reasoning":{"mandatory":true}},
+            {"id":"unlisted","name":"Unlisted","reasoning":{"mandatory":false,"supported_efforts":null}},
+            {"id":"future","name":"Future","reasoning":{"mandatory":true,"supported_efforts":["ultra","high"]}},
+            {"id":"plain","name":"Plain"}
+        ]}"#;
+        let models = parse_catalog(&ProviderId::new("openrouter"), catalog).unwrap();
+        let codec = OpenRouterResponsesCodec {
+            models: Arc::new(RwLock::new(models)),
+        };
+        let messages = [Message::user("hello")];
+        let request = LlmRequest {
+            model_id: model,
+            messages: &messages,
+            tools: &[],
+            options: &RequestOptions::default(),
+            credential: None,
+            reasoning_effort: wanted,
+            extensions: Extensions::default(),
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&codec.request(&request).unwrap()).unwrap();
+        body["reasoning"]["effort"].as_str().map(str::to_owned)
+    }
+
+    #[test]
+    fn responses_sends_the_exact_effort_a_model_accepts() {
+        use llm::ReasoningEffort::*;
+
+        for (effort, sent) in [
+            (None, "none"),
+            (High, "high"),
+            (XHigh, "xhigh"),
+            (Max, "max"),
+        ] {
+            assert_eq!(wire_effort("open", effort).as_deref(), Some(sent));
+            assert_eq!(wire_effort("unlisted", effort).as_deref(), Some(sent));
+        }
+    }
+
+    #[test]
+    fn responses_sends_the_nearest_effort_a_model_accepts() {
+        use llm::ReasoningEffort::*;
+
+        assert_eq!(wire_effort("sparse", Max).as_deref(), Some("high"));
+        // Equally near: thinking less than asked for would be the surprise.
+        assert_eq!(wire_effort("sparse", Medium).as_deref(), Some("high"));
+        // `none` is as near as `low`, but would turn reasoning off.
+        assert_eq!(wire_effort("sparse", Minimal).as_deref(), Some("low"));
+        assert_eq!(wire_effort("future", Low).as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn responses_never_asks_a_mandatory_reasoner_to_stop() {
+        use llm::ReasoningEffort::None as Off;
+
+        assert_eq!(wire_effort("always", Off).as_deref(), Some("low"));
+        assert_eq!(wire_effort("always-unlisted", Off), None);
+    }
+
+    #[test]
+    fn responses_sends_the_chosen_effort_to_a_model_it_knows_nothing_about() {
+        use llm::ReasoningEffort::{Max, None as Off};
+
+        for model in ["plain", "not-in-the-catalog"] {
+            assert_eq!(wire_effort(model, Max).as_deref(), Some("max"));
+            assert_eq!(wire_effort(model, Off), None);
+        }
+    }
+
+    #[test]
     fn responses_sends_server_tools_as_typed_items() {
         let tools = [llm::ToolSpec::Server(llm::ServerTool {
             kind: "openrouter:web_search".into(),
@@ -367,7 +501,7 @@ mod codec_tests {
 
 pub struct OpenRouterProvider {
     id: ProviderId,
-    models: std::sync::RwLock<Vec<ModelInfo>>,
+    models: Arc<RwLock<Vec<ModelInfo>>>,
     tools: Vec<ProviderTool>,
     apis: Vec<(ApiId, Arc<dyn LlmApi>)>,
     auth: Arc<dyn AuthResolver>,
@@ -523,14 +657,18 @@ impl OpenRouterBuilder {
 
     pub fn build(self) -> Result<OpenRouterProvider, ProviderError> {
         let http = Arc::new(HttpClient::new());
+        let models = Arc::new(RwLock::new(self.models));
         let apis: Vec<(ApiId, Arc<dyn LlmApi>)> = match self.api {
             Some(api) => vec![(ApiId::ChatCompletions, api)],
             None => vec![
                 (
                     ApiId::OpenAiResponses,
                     Arc::new(
-                        ResponsesApi::new(BASE_URL, http.clone())
-                            .with_codec(Arc::new(OpenRouterResponsesCodec)),
+                        ResponsesApi::new(BASE_URL, http.clone()).with_codec(Arc::new(
+                            OpenRouterResponsesCodec {
+                                models: Arc::clone(&models),
+                            },
+                        )),
                     ),
                 ),
                 (
@@ -550,7 +688,7 @@ impl OpenRouterBuilder {
         })?;
         Ok(OpenRouterProvider {
             id: ProviderId::new("openrouter"),
-            models: std::sync::RwLock::new(self.models),
+            models,
             tools: vec![
                 ProviderTool::server("openrouter:web_fetch", "Fetch a web page")
                     .with_capability(Capability::WebFetch),
@@ -594,6 +732,7 @@ fn parse_catalog(provider: &ProviderId, payload: &str) -> Result<Vec<ModelInfo>,
             name,
             pricing,
             context_length: entry.context_length,
+            reasoning: entry.reasoning.map(ReasoningSupport::from),
         });
     }
     Ok(models)
@@ -612,6 +751,32 @@ struct CatalogModel {
     #[serde(default)]
     context_length: Option<u64>,
     pricing: Option<CatalogPricing>,
+    #[serde(default)]
+    reasoning: Option<CatalogReasoning>,
+}
+
+/// Levels are read as text, so one Alan does not know yet is skipped instead
+/// of failing the whole catalog.
+#[derive(Deserialize)]
+struct CatalogReasoning {
+    #[serde(default)]
+    supported_efforts: Option<Vec<String>>,
+    #[serde(default)]
+    mandatory: bool,
+}
+
+impl From<CatalogReasoning> for ReasoningSupport {
+    fn from(reasoning: CatalogReasoning) -> Self {
+        Self {
+            efforts: reasoning
+                .supported_efforts
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|effort| effort.parse().ok())
+                .collect(),
+            mandatory: reasoning.mandatory,
+        }
+    }
 }
 
 #[derive(Deserialize)]

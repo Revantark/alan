@@ -43,6 +43,7 @@ impl GoogleProvider {
                     output_cost_per_token: 0.0,
                 }),
                 context_length: Some(1048576),
+                reasoning: None,
             },
             ModelInfo {
                 provider: ProviderId::new("google"),
@@ -53,6 +54,7 @@ impl GoogleProvider {
                     output_cost_per_token: 0.0,
                 }),
                 context_length: Some(1048576),
+                reasoning: None,
             },
         ])
     }

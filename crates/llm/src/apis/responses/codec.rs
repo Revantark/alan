@@ -1,7 +1,8 @@
+use super::replay::{ReplayItem, assistant_items, portable_item, verbatim_item};
 use crate::apis::stream::WireError;
 use crate::{
     ContentPart, LlmApiCodec, LlmError, LlmRequest, LlmStreamDecoder, Message, ReasoningEffort,
-    Role, ToolSpec, Usage,
+    Role, StopReason, ToolSpec, Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -47,8 +48,19 @@ pub struct BaseRequest<'a> {
 
 impl<'a> BaseRequest<'a> {
     /// Build the request body, rejecting tool outputs without a matching
-    /// `call_id` in the history.
+    /// `call_id` in the history. Earlier output is sent back in the form any
+    /// Responses provider accepts.
     pub fn new(request: &'a LlmRequest<'a>) -> Result<Self, LlmError> {
+        Self::with_replay(request, portable_item)
+    }
+
+    /// Like [`Self::new`], but sends earlier output back exactly as it was
+    /// received, for a provider that accepts every item it may have produced.
+    pub fn with_verbatim_history(request: &'a LlmRequest<'a>) -> Result<Self, LlmError> {
+        Self::with_replay(request, verbatim_item)
+    }
+
+    fn with_replay(request: &'a LlmRequest<'a>, replay: ReplayItem) -> Result<Self, LlmError> {
         let instructions = instructions(request.messages);
         let call_ids: HashSet<&str> = request
             .messages
@@ -59,7 +71,7 @@ impl<'a> BaseRequest<'a> {
             .collect();
         let mut input = Vec::new();
         for message in request.messages {
-            input.extend(message_items(message, &call_ids)?);
+            input.extend(message_items(message, &call_ids, replay)?);
         }
         let tools = request
             .tools
@@ -76,6 +88,15 @@ impl<'a> BaseRequest<'a> {
             include: vec![REASONING_INCLUDE],
             reasoning: reasoning_config(request.reasoning_effort),
         })
+    }
+
+    /// Send `effort` as it is, for a provider that knows which levels the
+    /// model accepts. `None` leaves the model on its default.
+    pub fn with_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning = effort.map(|effort| ReasoningConfig {
+            effort: effort.as_str(),
+        });
+        self
     }
 }
 
@@ -102,6 +123,8 @@ pub(crate) struct WireEvent {
     pub(crate) response: Option<WireResponse>,
     #[serde(default)]
     pub(crate) error: Option<WireError>,
+    #[serde(default)]
+    pub(crate) code: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -114,6 +137,29 @@ pub(crate) struct WireResponse {
     pub(crate) output: Vec<serde_json::Value>,
     #[serde(default)]
     pub(crate) error: Option<WireError>,
+    /// OpenRouter's own classification, more precise than `error.code`.
+    #[serde(default)]
+    pub(crate) error_type: Option<String>,
+    #[serde(default)]
+    incomplete_details: Option<IncompleteDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IncompleteDetails {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl WireResponse {
+    /// Why an incomplete response stopped. Every reason but the filter is a
+    /// limit of some kind: output tokens, or time to reason.
+    pub(crate) fn incomplete_reason(&self) -> StopReason {
+        let details = self.incomplete_details.as_ref();
+        match details.and_then(|details| details.reason.as_deref()) {
+            Some("content_filter") => StopReason::ContentFilter,
+            _ => StopReason::Length,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -130,6 +176,7 @@ pub(crate) struct WireUsage {
 #[serde(default)]
 struct InputTokensDetails {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -162,6 +209,10 @@ fn usage_from_wire(usage: &WireUsage) -> Usage {
             .input_tokens_details
             .as_ref()
             .and_then(|details| details.cached_tokens),
+        cache_write_tokens: usage
+            .input_tokens_details
+            .as_ref()
+            .and_then(|details| details.cache_write_tokens),
         reasoning_tokens: usage
             .output_tokens_details
             .as_ref()
@@ -197,11 +248,12 @@ fn instructions(messages: &[Message]) -> Option<String> {
 fn message_items(
     message: &Message,
     call_ids: &HashSet<&str>,
+    replay: ReplayItem,
 ) -> Result<Vec<serde_json::Value>, LlmError> {
     match message.role {
         Role::System => Ok(Vec::new()),
         Role::User => Ok(vec![user_item(message)?]),
-        Role::Assistant => Ok(assistant_items(message)),
+        Role::Assistant => Ok(assistant_items(message, replay)),
         Role::Tool => tool_output_item(message, call_ids).map(|item| vec![item]),
     }
 }
@@ -241,47 +293,6 @@ fn input_image(url: &str) -> serde_json::Value {
     })
 }
 
-/// Assistant turns replay as: reasoning items (verbatim, original position),
-/// then the text message, then function calls. Reasoning entries that are not
-/// Responses reasoning items (e.g. summaries captured from other providers)
-/// are skipped; the recorded `encrypted_content` is preserved untouched.
-fn assistant_items(message: &Message) -> Vec<serde_json::Value> {
-    let mut items = Vec::new();
-    if let Some(details) = &message.reasoning_details {
-        for detail in details {
-            if detail.get("type").and_then(serde_json::Value::as_str) == Some("reasoning") {
-                items.push(detail.clone());
-            }
-        }
-    }
-
-    let calls = message.tool_calls.as_deref().unwrap_or(&[]);
-    let text = message_text(message);
-    if !items.is_empty() && calls.is_empty() && text.is_none() {
-        // A reasoning item directly before the next user message is rejected
-        // by the backend (HTTP 400); without other content in this turn there
-        // is nothing to keep it attached to, so drop it.
-        items.clear();
-    }
-
-    if let Some(text) = text {
-        items.push(serde_json::json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": text }],
-        }));
-    }
-    for call in calls {
-        items.push(serde_json::json!({
-            "type": "function_call",
-            "call_id": call.id,
-            "name": call.name,
-            "arguments": call.arguments,
-        }));
-    }
-    items
-}
-
 fn tool_output_item(
     message: &Message,
     call_ids: &HashSet<&str>,
@@ -319,25 +330,6 @@ fn tool_output_item(
         "call_id": call_id,
         "output": output,
     }))
-}
-
-fn message_text(message: &Message) -> Option<String> {
-    if let Some(parts) = &message.content_parts {
-        let joined = parts
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                ContentPart::Image { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return (!joined.is_empty()).then_some(joined);
-    }
-    message
-        .content
-        .as_deref()
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
 }
 
 fn wire_tool(tool: &ToolSpec) -> Result<serde_json::Value, LlmError> {
@@ -637,6 +629,167 @@ mod tests {
         assert_eq!(input[2]["call_id"], "call_1");
         assert_eq!(input[3]["type"], "function_call_output");
         assert_eq!(input[3]["call_id"], "call_1");
+    }
+
+    fn text_item(id: &str, phase: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "message",
+            "id": id,
+            "role": "assistant",
+            "status": "completed",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    }
+
+    fn call_item(call_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": call_id,
+            "name": "bash",
+            "arguments": "{}",
+            "status": "completed",
+        })
+    }
+
+    /// The input items sent for one assistant turn received as `items`.
+    fn replayed(
+        text: Option<&str>,
+        calls: &[&str],
+        items: Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|id| ToolCall {
+                id: (*id).into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                signature: None,
+            })
+            .collect();
+        let turn = if calls.is_empty() {
+            Message::assistant_with_reasoning(text.map(str::to_owned), None, Vec::new())
+        } else {
+            Message::assistant_with_tool_calls_and_reasoning(
+                text.map(str::to_owned),
+                calls,
+                None,
+                Vec::new(),
+            )
+        };
+        let body = body_for(&[turn.with_output_items(items)]);
+        body["input"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_turn_replays_in_the_order_it_was_received() {
+        let items = vec![
+            reasoning_item("rs_1", "ENC1"),
+            text_item("msg_1", "commentary", "Looking first."),
+            reasoning_item("rs_2", "ENC2"),
+            text_item("msg_2", "commentary", "Now editing."),
+            call_item("call_1"),
+        ];
+
+        let message = |text: &str| {
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": text}],
+            })
+        };
+        assert_eq!(
+            replayed(Some("Looking first.Now editing."), &["call_1"], items),
+            [
+                reasoning_item("rs_1", "ENC1"),
+                message("Looking first."),
+                reasoning_item("rs_2", "ENC2"),
+                message("Now editing."),
+                serde_json::json!({
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "bash",
+                    "arguments": "{}",
+                }),
+            ]
+        );
+    }
+
+    /// Another provider may have run the hosted tool, so its result means
+    /// nothing here.
+    #[test]
+    fn hosted_tool_results_are_left_out_by_default() {
+        let items = vec![
+            serde_json::json!({"type": "openrouter:web_search", "id": "ws_1", "status": "completed"}),
+            text_item("msg_1", "final_answer", "Found it."),
+        ];
+        let input = replayed(Some("Found it."), &[], items);
+
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["phase"], "final_answer");
+    }
+
+    /// Not every provider knows the `refusal` content part.
+    #[test]
+    fn a_refusal_replays_as_plain_text() {
+        let refusal = serde_json::json!({
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+        });
+        let input = replayed(Some("I can't help with that."), &[], vec![refusal]);
+
+        assert_eq!(
+            input[0]["content"],
+            serde_json::json!([{"type": "output_text", "text": "I can't help with that."}])
+        );
+    }
+
+    #[test]
+    fn a_replayed_turn_never_ends_with_reasoning() {
+        let cut_off = vec![
+            text_item("msg_1", "commentary", "Looking."),
+            reasoning_item("rs_1", "ENC"),
+        ];
+        let input = replayed(Some("Looking."), &[], cut_off);
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "message");
+
+        assert!(replayed(None, &[], vec![reasoning_item("rs_1", "ENC")]).is_empty());
+        // An empty message does not count as something to attach it to.
+        let blank = vec![
+            reasoning_item("rs_1", "ENC"),
+            text_item("msg_1", "final_answer", ""),
+        ];
+        assert!(replayed(None, &[], blank).is_empty());
+    }
+
+    #[test]
+    fn a_turn_is_rebuilt_when_its_items_do_not_cover_it() {
+        let without_call_id = serde_json::json!({"type": "function_call", "id": "call_1", "name": "bash", "arguments": "{}"});
+        for items in [
+            vec![reasoning_item("rs_1", "ENC"), call_item("call_1")],
+            vec![
+                reasoning_item("rs_1", "ENC"),
+                text_item("msg_1", "commentary", "Checking."),
+            ],
+            vec![
+                reasoning_item("rs_1", "ENC"),
+                text_item("msg_1", "commentary", "Checking."),
+                without_call_id,
+            ],
+        ] {
+            let input = replayed(Some("Checking."), &["call_1"], items);
+            let kinds: Vec<_> = input
+                .iter()
+                .map(|item| item["type"].as_str().unwrap())
+                .collect();
+
+            assert_eq!(kinds, ["reasoning", "message", "function_call"]);
+            assert_eq!(input[1]["content"][0]["text"], "Checking.");
+            assert_eq!(input[2]["call_id"], "call_1");
+        }
     }
 
     #[test]

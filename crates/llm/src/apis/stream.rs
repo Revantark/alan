@@ -105,12 +105,32 @@ impl ToolIndices {
 
 /// Error object carried by provider stream events:
 /// `{"code": ..., "message": ...}`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct WireError {
     #[serde(default)]
     pub(crate) code: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) message: Option<String>,
+    /// A classification next to the code, sent by some gateways.
+    #[serde(default)]
+    pub(crate) error_type: Option<String>,
+}
+
+impl WireError {
+    /// The code and the type, as far as they are known.
+    fn label(&self) -> Option<String> {
+        let code = self.code.as_ref().and_then(|code| {
+            code.as_str()
+                .map(str::to_owned)
+                .or_else(|| code.as_i64().map(|code| code.to_string()))
+        });
+        let labels = [
+            code.map(|code| format!("code {code}")),
+            self.error_type.as_ref().map(|kind| format!("type {kind}")),
+        ];
+        let label = labels.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        (!label.is_empty()).then_some(label)
+    }
 }
 
 /// Build the stream error for a provider error event, surfacing the error
@@ -121,14 +141,8 @@ pub(crate) fn stream_error(
     message: Option<String>,
 ) -> LlmError {
     let mut parts = Vec::new();
-    if let Some(error) = &error
-        && let Some(code) = error.code.as_ref().and_then(|code| {
-            code.as_str()
-                .map(str::to_owned)
-                .or_else(|| code.as_i64().map(|code| code.to_string()))
-        })
-    {
-        parts.push(format!("code {code}"));
+    if let Some(label) = error.as_ref().and_then(WireError::label) {
+        parts.push(label);
     }
     if let Some(message) = error.and_then(|error| error.message) {
         parts.push(message);
@@ -264,6 +278,7 @@ mod tests {
             Some(WireError {
                 code: Some(serde_json::json!("rate_limit")),
                 message: Some("slow down".into()),
+                ..WireError::default()
             }),
             Some("event message".into()),
         );
@@ -277,6 +292,7 @@ mod tests {
             Some(WireError {
                 code: Some(serde_json::json!(429)),
                 message: None,
+                ..WireError::default()
             }),
             None,
         );

@@ -617,6 +617,30 @@ def breaks(app):
 
 
 @case
+def stopped(app):
+    """A refused or cut off answer says so, also after resuming."""
+    app.start()
+    app.run("refused", "a content filter stopped it.")
+    app.run("cutoff", "Ask it to continue.")
+    expected = [
+        "refused",
+        "The model declined to answer, or a content filter stopped it.",
+        "cutoff",
+        "✓ looking around",
+        "Half an ans",
+        "The answer was cut off because the model reached a limit. Ask it to continue.",
+    ]
+    check(app.chat() == expected, app.chat())
+
+    app.key("C-c")
+    app.until(lambda s: "Session saved" in s, "Alan to quit")
+    app.stop()
+    app.start("-c")
+    app.keep("resumed")
+    check(app.chat() == expected, app.chat())
+
+
+@case
 def headless(app):
     """19. alan -p prints only the answer."""
     done = subprocess.run(

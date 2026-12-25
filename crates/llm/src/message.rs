@@ -43,6 +43,9 @@ pub struct Message {
     pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_details: Option<Vec<serde_json::Value>>,
+    /// See [`LlmResponse::output_items`](crate::LlmResponse::output_items).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_items: Option<Vec<serde_json::Value>>,
 }
 
 impl Message {
@@ -63,6 +66,7 @@ impl Message {
             tool_call_id: None,
             reasoning: None,
             reasoning_details: None,
+            output_items: None,
         }
     }
 
@@ -79,6 +83,7 @@ impl Message {
             tool_call_id: None,
             reasoning,
             reasoning_details: (!reasoning_details.is_empty()).then_some(reasoning_details),
+            output_items: None,
         }
     }
 
@@ -96,7 +101,14 @@ impl Message {
             tool_call_id: None,
             reasoning,
             reasoning_details: (!reasoning_details.is_empty()).then_some(reasoning_details),
+            output_items: None,
         }
+    }
+
+    /// Attach the raw output items this message was received as.
+    pub fn with_output_items(mut self, items: Vec<serde_json::Value>) -> Self {
+        self.output_items = (!items.is_empty()).then_some(items);
+        self
     }
 
     pub fn tool_result(content: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
@@ -108,6 +120,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             reasoning: None,
             reasoning_details: None,
+            output_items: None,
         }
     }
 
@@ -125,6 +138,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             reasoning: None,
             reasoning_details: None,
+            output_items: None,
         }
     }
 
@@ -137,6 +151,7 @@ impl Message {
             tool_call_id: None,
             reasoning: None,
             reasoning_details: None,
+            output_items: None,
         }
     }
 }

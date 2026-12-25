@@ -33,20 +33,15 @@ impl LlmApiCodec for DeepSeekResponsesCodec {
                 continue;
             }
 
-            // DeepSeek cannot restore encrypted/summary reasoning from other
-            // APIs, so keep only plain-text reasoning items that carry content.
-            let details = message.reasoning_details.get_or_insert_with(Vec::new);
-            details.retain(|item| {
-                item["type"] == "reasoning"
-                    && item["content"]
-                        .as_array()
-                        .is_some_and(|content| !content.is_empty())
-            });
-
-            if details.is_empty()
-                && let Some(text) = message.reasoning.as_ref().filter(|text| !text.is_empty())
-            {
-                details.push(serde_json::json!({"type":"reasoning", "content":[{"type":"reasoning_text", "text":text}]}));
+            let thought = message.reasoning.as_deref().unwrap_or_default();
+            if let Some(items) = &mut message.output_items {
+                keep_plain_reasoning(items, thought);
+                // DeepSeek wants each call next to its output.
+                items.sort_by_key(|item| item["type"] == "function_call");
+            } else {
+                let details = message.reasoning_details.get_or_insert_with(Vec::new);
+                details.retain(|item| item["type"] == "reasoning");
+                keep_plain_reasoning(details, thought);
             }
         }
 
@@ -75,6 +70,24 @@ impl LlmApiCodec for DeepSeekResponsesCodec {
 
     fn decoder(&self) -> Box<dyn llm::LlmStreamDecoder> {
         Box::new(llm::apis::responses::ResponsesDecoder::default())
+    }
+}
+
+/// DeepSeek cannot restore encrypted or summarized reasoning from other APIs,
+/// so keep only the reasoning items that carry plain text. When none is left,
+/// `thought`, the text shown to the user, takes their place.
+fn keep_plain_reasoning(items: &mut Vec<serde_json::Value>, thought: &str) {
+    items.retain(|item| {
+        item["type"] != "reasoning"
+            || item["content"]
+                .as_array()
+                .is_some_and(|content| !content.is_empty())
+    });
+    if !thought.is_empty() && !items.iter().any(|item| item["type"] == "reasoning") {
+        items.insert(
+            0,
+            json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": thought}]}),
+        );
     }
 }
 
@@ -385,6 +398,7 @@ fn parse_catalog(provider: &ProviderId, payload: &str) -> Result<Vec<ModelInfo>,
             name,
             pricing: None,
             context_length: entry.context_window,
+            reasoning: None,
         });
     }
     Ok(models)
@@ -710,6 +724,61 @@ mod codec_tests {
             .unwrap();
         assert_eq!(overridden.apis()[0].0, ApiId::ChatCompletions);
         assert!(Arc::ptr_eq(&api, &overridden.apis()[0].1));
+    }
+
+    /// The turn came from a provider with encrypted reasoning, and with text
+    /// after the call. DeepSeek can read neither.
+    #[test]
+    fn responses_adapts_output_items_to_what_deepseek_accepts() {
+        let call = json!({"type": "function_call", "id": "fc_1", "call_id": "c", "name": "read", "arguments": "{}"});
+        let text = json!({
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Reading."}],
+        });
+        let plain = json!({"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "own words"}]});
+        let encrypted =
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "ENC"});
+
+        for (reasoning, thought) in [(encrypted, "summary"), (plain, "own words")] {
+            let history = [
+                Message::assistant_with_tool_calls_and_reasoning(
+                    Some("Reading.".into()),
+                    vec![llm::ToolCall {
+                        id: "c".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                        ..Default::default()
+                    }],
+                    Some("summary".into()),
+                    Vec::new(),
+                )
+                .with_output_items(vec![reasoning, call.clone(), text.clone()]),
+                Message::tool_result("ok", "c"),
+            ];
+            let body = wire_body(
+                &DeepSeekResponsesCodec,
+                ReasoningEffort::High,
+                &history,
+                &[],
+            );
+            let input = body["input"].as_array().unwrap();
+            let kinds: Vec<_> = input
+                .iter()
+                .map(|item| item["type"].as_str().unwrap())
+                .collect();
+
+            assert_eq!(
+                kinds,
+                [
+                    "reasoning",
+                    "message",
+                    "function_call",
+                    "function_call_output"
+                ]
+            );
+            assert_eq!(input[0]["content"][0]["text"], thought);
+            assert!(input[0].get("encrypted_content").is_none());
+        }
     }
 
     #[test]
