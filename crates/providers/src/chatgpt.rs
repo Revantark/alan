@@ -316,6 +316,7 @@ fn default_models() -> Vec<ModelInfo> {
             name: name.to_string(),
             pricing: None,
             context_length: Some(1_000_000),
+            reasoning: None,
         })
         .to_vec()
 }

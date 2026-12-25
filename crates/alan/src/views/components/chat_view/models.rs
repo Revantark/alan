@@ -8,7 +8,8 @@ use crate::root::AlanAction;
 use alan_tui::TaskError;
 use alan_tui::context::Context;
 use providers::{
-    Model, ModelInfo, ModelOptions, OpenRouterOptions, ProviderId, ProviderRegistry, bind_model,
+    Model, ModelInfo, ModelOptions, OpenRouterOptions, ProviderId, ProviderRegistry,
+    ReasoningSupport, bind_model,
 };
 use std::sync::Arc;
 
@@ -406,6 +407,20 @@ pub(crate) fn all_models(providers: &ProviderRegistry) -> Vec<ModelInfo> {
         .collect()
 }
 
+/// What the catalog says about the reasoning of the model bound as `info`,
+/// which itself carries no catalog details.
+pub(crate) fn reasoning_support(
+    providers: &ProviderRegistry,
+    info: &ModelInfo,
+) -> Option<ReasoningSupport> {
+    providers
+        .get(&info.provider)?
+        .models()
+        .into_iter()
+        .find(|model| model.id == info.id)?
+        .reasoning
+}
+
 /// The models a picker offers: every provider's, minus `hidden`'s.
 fn picker_models(providers: &ProviderRegistry, hidden: Option<&ProviderId>) -> Vec<ModelInfo> {
     all_models(providers)
@@ -477,6 +492,33 @@ mod tests {
 
         assert_eq!(all, ["grok-4", "llama"]);
         assert_eq!(without_grok, ["llama"]);
+    }
+
+    #[test]
+    fn reasoning_support_comes_from_the_catalog_of_the_bound_provider() {
+        let support = ReasoningSupport {
+            efforts: vec![llm::ReasoningEffort::High],
+            mandatory: true,
+        };
+        let openrouter = ProviderId::new("openrouter");
+        let bound = ModelInfo::new("shared", openrouter.clone());
+        let listed = ModelInfo {
+            reasoning: Some(support.clone()),
+            ..bound.clone()
+        };
+        let provider_with_catalog = providers::OpenRouterProvider::builder("key")
+            .with_models([listed])
+            .build()
+            .unwrap();
+        let registry = ProviderRegistry::new([]);
+        registry.insert(provider("grok", &["shared"]));
+        registry.insert(Arc::new(provider_with_catalog));
+
+        assert_eq!(reasoning_support(&registry, &bound), Some(support));
+        let elsewhere = ModelInfo::new("shared", ProviderId::new("grok"));
+        assert_eq!(reasoning_support(&registry, &elsewhere), None);
+        let unlisted = ModelInfo::new("other", openrouter);
+        assert_eq!(reasoning_support(&registry, &unlisted), None);
     }
 
     /// A switch carries the session's reasoning effort over and recomputes

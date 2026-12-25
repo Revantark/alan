@@ -1,10 +1,12 @@
 //! Session lifecycle commands: `/new`, `/fork`, `/effort`, `/rename`,
 //! `/summarize-new`, and the steering flow.
 
-use super::ChatView;
+use super::{ChatView, models};
+use crate::core::effort::effort_message;
 use crate::root::AlanAction;
 use crate::views::components::{SearchListEvent, SearchListOverlay, derive_checkpoints};
 use alan_tui::context::Context;
+use std::sync::Arc;
 
 /// `/new`: reset to a fresh, empty session.
 pub(crate) fn start_new_session(view: &mut ChatView, cx: &mut Context<'_, ChatView, AlanAction>) {
@@ -120,6 +122,7 @@ pub(crate) fn apply_effort(
     };
 
     let agent = agent.clone();
+    let providers = Arc::clone(&view.providers);
     cx.spawn(
         async move {
             agent
@@ -131,7 +134,8 @@ pub(crate) fn apply_effort(
                 .await
                 .map_err(|error| alan_tui::TaskError(error.into()))?;
 
-            Ok::<_, alan_tui::TaskError>(format!("reasoning effort set to {effort}"))
+            let support = models::reasoning_support(&providers, &agent.info().await);
+            Ok::<_, alan_tui::TaskError>(effort_message(effort, support.as_ref()))
         },
         move |result, view, cx| match result {
             Ok(msg) => {

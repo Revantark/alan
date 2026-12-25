@@ -35,6 +35,34 @@ pub struct ModelCapabilities {
     pub reasoning: Option<ReasoningEffort>,
 }
 
+/// The reasoning levels a model accepts, as its provider's catalog lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningSupport {
+    /// Empty when the catalog lists no levels: any may be sent.
+    pub efforts: Vec<ReasoningEffort>,
+    /// The model always reasons, and rejects a request not to.
+    pub mandatory: bool,
+}
+
+impl ReasoningSupport {
+    /// The level to send when `wanted` is chosen: that level if the model
+    /// accepts it, or else the nearest, the higher of two equally near.
+    /// `None` means sending no level, which leaves the model on its default.
+    pub fn resolve(&self, wanted: ReasoningEffort) -> Option<ReasoningEffort> {
+        if wanted == ReasoningEffort::None && !self.mandatory {
+            return Some(wanted);
+        }
+        let distance = |level: ReasoningEffort| (level as u8).abs_diff(wanted as u8);
+        self.efforts
+            .iter()
+            .copied()
+            // Turning reasoning off is not a nearby level, it is the opposite.
+            .filter(|level| *level != ReasoningEffort::None)
+            .min_by_key(|level| (distance(*level), std::cmp::Reverse(*level as u8)))
+            .or((wanted != ReasoningEffort::None).then_some(wanted))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input_cost_per_token: f64,
@@ -48,6 +76,9 @@ pub struct ModelInfo {
     pub name: String,
     pub pricing: Option<ModelPricing>,
     pub context_length: Option<u64>,
+    /// `None` when the catalog says nothing about reasoning.
+    #[serde(default)]
+    pub reasoning: Option<ReasoningSupport>,
 }
 
 impl ModelInfo {
@@ -58,6 +89,7 @@ impl ModelInfo {
             name: model_id.into(),
             pricing: Some(crate::ModelPricing::default()),
             context_length: None,
+            reasoning: None,
         }
     }
 }

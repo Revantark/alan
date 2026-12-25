@@ -97,6 +97,7 @@ mod tests {
             model: None,
             reasoning: None,
             reasoning_details: Vec::new(),
+            output_items: Vec::new(),
         })
     }
 

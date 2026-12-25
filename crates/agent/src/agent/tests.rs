@@ -28,6 +28,7 @@ impl LlmApi for FakeApi {
             model: Some(request.model_id.to_owned()),
             reasoning: None,
             reasoning_details: Vec::new(),
+            output_items: Vec::new(),
         };
         let text = response.text();
         let model = response.model.clone();
@@ -117,6 +118,7 @@ fn model_with_api(api: Arc<dyn LlmApi>) -> Model {
         name: "Test".into(),
         pricing: None,
         context_length: None,
+        reasoning: None,
     };
     let provider = OpenRouterProvider::builder("key")
         .with_models([info])
@@ -137,6 +139,7 @@ fn model_with_reasoning(effort: llm::ReasoningEffort) -> Model {
         name: "Test".into(),
         pricing: None,
         context_length: None,
+        reasoning: None,
     };
     let provider = OpenRouterProvider::builder("key")
         .with_models([info])
@@ -886,6 +889,7 @@ impl LlmApi for ToolCallingApi {
                 model: Some(request.model_id.to_owned()),
                 reasoning: None,
                 reasoning_details: Vec::new(),
+                output_items: Vec::new(),
             };
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(LlmEvent::ToolCallDelta {
@@ -913,6 +917,7 @@ impl LlmApi for ToolCallingApi {
                 model: Some(request.model_id.to_owned()),
                 reasoning: None,
                 reasoning_details: Vec::new(),
+                output_items: Vec::new(),
             };
             let text = response.text();
             let model = response.model.clone();
@@ -1616,6 +1621,7 @@ impl LlmApi for ImageInspectApi {
             model: Some(request.model_id.to_owned()),
             reasoning: None,
             reasoning_details: Vec::new(),
+            output_items: Vec::new(),
         };
         let text = response.text();
         let model = response.model.clone();

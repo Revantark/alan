@@ -451,5 +451,6 @@ pub(super) fn partial_response(text: &str) -> LlmResponse {
         model: None,
         reasoning: None,
         reasoning_details: Vec::new(),
+        output_items: Vec::new(),
     }
 }

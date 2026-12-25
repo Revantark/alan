@@ -17,7 +17,9 @@ pub use deepseek::{DeepSeekBuilder, DeepSeekProvider};
 pub use auth::{
     ApiKeyAuth, AuthError, AuthMethod, AuthResolver, AuthResult, CredentialAuth, Resolved,
 };
-pub use catalog::{ApiId, ModelCapabilities, ModelInfo, ModelPricing, ProviderId};
+pub use catalog::{
+    ApiId, ModelCapabilities, ModelInfo, ModelPricing, ProviderId, ReasoningSupport,
+};
 pub use chatgpt::{
     ChatGptAuth, ChatGptError, ChatGptProvider, ChatGptProviderBuilder, account_id_from_token,
     constants,

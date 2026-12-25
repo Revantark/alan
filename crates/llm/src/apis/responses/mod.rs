@@ -1,14 +1,15 @@
 mod codec;
+mod replay;
 
 pub use codec::{BaseRequest, DefaultResponsesCodec, decode_usage};
 
-use super::stream::{ToolIndices, sse_events, stream_error};
+use super::stream::{ToolIndices, WireError, sse_events, stream_error};
 use crate::{
     Headers, HttpClient, LlmApi, LlmApiCodec, LlmError, LlmEvent, LlmRequest, LlmStream,
     LlmStreamDecoder, SessionId, StopReason, Usage,
 };
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 const ENDPOINT: &str = "/responses";
@@ -82,6 +83,12 @@ pub struct ResponsesDecoder {
     /// a trailing `...arguments.done` does not duplicate them.
     emitted_arguments: HashSet<usize>,
     tool_indices: ToolIndices,
+    /// Finished output items by `output_index`: parallel items may finish out
+    /// of order.
+    output: BTreeMap<usize, serde_json::Value>,
+    /// The model answered with a refusal, which some servers report as a
+    /// normal completion.
+    refused: bool,
 }
 
 impl Default for ResponsesDecoder {
@@ -102,6 +109,8 @@ impl ResponsesDecoder {
             done: false,
             emitted_arguments: HashSet::new(),
             tool_indices: ToolIndices::default(),
+            output: BTreeMap::new(),
+            refused: false,
         }
     }
 }
@@ -140,6 +149,12 @@ impl ResponsesDecoder {
                 }
             }
             "response.output_text.delta" => {
+                if let Some(text) = event.delta.filter(|text| !text.is_empty()) {
+                    events.push(LlmEvent::TextDelta { text });
+                }
+            }
+            "response.refusal.delta" => {
+                self.refused = true;
                 if let Some(text) = event.delta.filter(|text| !text.is_empty()) {
                     events.push(LlmEvent::TextDelta { text });
                 }
@@ -186,21 +201,30 @@ impl ResponsesDecoder {
                     });
                 }
             }
-            "response.output_item.done" => self.handle_item_done(event, &mut events),
+            "response.output_item.done" => self.handle_item_done(event),
             "response.completed" => {
                 let response = event.response.unwrap_or_default();
                 self.complete(response, StopReason::Stop, &mut events)?;
             }
             "response.incomplete" => {
                 let response = event.response.unwrap_or_default();
-                self.complete(response, StopReason::Length, &mut events)?;
+                let stop_reason = response.incomplete_reason();
+                self.complete(response, stop_reason, &mut events)?;
             }
             "response.failed" => {
                 let response = event.response.unwrap_or_default();
-                let error = response.error.or(event.error);
-                return Err(stream_error("responses", error, event.message));
+                let mut error = response.error.or(event.error).unwrap_or_default();
+                error.error_type = response.error_type.or(error.error_type);
+                return Err(stream_error("responses", Some(error), event.message));
             }
-            "error" => return Err(stream_error("responses", event.error, event.message)),
+            "error" => {
+                // The Responses error event carries its code on the event.
+                let error = event.error.unwrap_or(WireError {
+                    code: event.code,
+                    ..WireError::default()
+                });
+                return Err(stream_error("responses", Some(error), event.message));
+            }
             other => tracing::debug!(event = other, "ignoring responses stream event"),
         }
         Ok(events)
@@ -244,19 +268,13 @@ impl ResponsesDecoder {
         });
     }
 
-    fn handle_item_done(&mut self, event: codec::WireEvent, events: &mut Vec<LlmEvent>) {
+    /// Keep the whole item, so the agent can send it back on the next request.
+    fn handle_item_done(&mut self, event: codec::WireEvent) {
         let Some(item) = event.item else {
             return;
         };
-        if item.get("type").and_then(serde_json::Value::as_str) != Some("reasoning") {
-            return;
-        }
-        // Keep the full reasoning item (including `encrypted_content`) so the
-        // agent can replay it verbatim on the next request.
-        events.push(LlmEvent::ReasoningDelta {
-            reasoning: String::new(),
-            details: vec![item],
-        });
+        let next = self.output.last_key_value().map_or(0, |(last, _)| last + 1);
+        self.output.insert(event.output_index.unwrap_or(next), item);
     }
 
     fn complete(
@@ -273,6 +291,8 @@ impl ResponsesDecoder {
             item.get("type").and_then(serde_json::Value::as_str) == Some("function_call")
         }) {
             StopReason::ToolUse
+        } else if self.refused {
+            StopReason::ContentFilter
         } else {
             fallback
         };
@@ -282,6 +302,13 @@ impl ResponsesDecoder {
             events.push(LlmEvent::Usage {
                 usage: usage.clone(),
             });
+        }
+        let mut items: Vec<_> = std::mem::take(&mut self.output).into_values().collect();
+        if items.is_empty() {
+            items = response.output;
+        }
+        if !items.is_empty() {
+            events.push(LlmEvent::OutputItems { items });
         }
         self.done = true;
         events.push(LlmEvent::Done {
@@ -714,7 +741,7 @@ mod tests {
         // Exactly once — a second copy would break tool JSON parsing with
         // "trailing characters".
         assert_eq!(calls[0].arguments, "{\"path\":\"main.rs\"}");
-        assert_eq!(response.reasoning_details.len(), 1);
+        assert_eq!(response.output_items.len(), 1);
     }
 
     #[tokio::test]
@@ -749,10 +776,132 @@ mod tests {
         let credential = crate::Credential::ApiKey("token".into());
         let response = collect(&api, user_request(&messages, &options, &credential)).await;
 
-        assert_eq!(response.reasoning_details.len(), 1);
-        assert_eq!(response.reasoning_details[0]["type"], "reasoning");
-        assert_eq!(response.reasoning_details[0]["encrypted_content"], "ENC");
-        assert_eq!(response.reasoning_details[0]["id"], "rs_1");
+        assert_eq!(response.output_items.len(), 1);
+        assert_eq!(response.output_items[0]["type"], "reasoning");
+        assert_eq!(response.output_items[0]["encrypted_content"], "ENC");
+        assert_eq!(response.output_items[0]["id"], "rs_1");
+    }
+
+    #[test]
+    fn a_refusal_is_shown_and_reported_as_filtered() {
+        let refusal = serde_json::json!({
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "refusal", "refusal": "I can't help with that."}],
+        });
+        // OpenAI completes such a response; OpenRouter marks it incomplete.
+        for last in [
+            serde_json::json!({"type": "response.completed", "response": {}}),
+            serde_json::json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "content_filter"}}}),
+        ] {
+            let response = decode(&[
+                serde_json::json!({"type": "response.refusal.delta", "output_index": 0, "delta": "I can't "}),
+                serde_json::json!({"type": "response.refusal.delta", "output_index": 0, "delta": "help with that."}),
+                serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": refusal}),
+                last,
+            ]);
+
+            assert_eq!(response.text(), "I can't help with that.");
+            assert_eq!(response.stop_reason, StopReason::ContentFilter);
+        }
+    }
+
+    #[test]
+    fn incomplete_reasons_map_to_stop_reasons() {
+        for (reason, expected) in [
+            ("content_filter", StopReason::ContentFilter),
+            ("max_output_tokens", StopReason::Length),
+            ("reasoning_deadline_exceeded", StopReason::Length),
+        ] {
+            let response = decode(&[
+                serde_json::json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": reason}}}),
+            ]);
+            assert_eq!(response.stop_reason, expected, "{reason}");
+        }
+    }
+
+    #[test]
+    fn stream_errors_keep_their_code_and_type() {
+        let error = |event: serde_json::Value| {
+            ResponsesDecoder::default()
+                .frame(&event.to_string())
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert_eq!(
+            error(serde_json::json!({"type": "response.failed", "response": {
+                "error": {"code": "server_error", "message": "Invalid credentials"},
+                "error_type": "authentication",
+            }})),
+            "invalid response: responses stream error (code server_error, type authentication: Invalid credentials)"
+        );
+        assert_eq!(
+            error(
+                serde_json::json!({"type": "error", "code": "rate_limit_exceeded", "message": "Slow down", "param": null})
+            ),
+            "invalid response: responses stream error (code rate_limit_exceeded: Slow down)"
+        );
+    }
+
+    #[test]
+    fn usage_includes_cache_writes() {
+        let usage = decode_usage(&serde_json::json!({
+            "input_tokens": 100,
+            "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 80},
+        }))
+        .unwrap();
+
+        assert_eq!(usage.cached_tokens, Some(10));
+        assert_eq!(usage.cache_write_tokens, Some(80));
+    }
+
+    /// Decode `events` and build the response from them.
+    fn decode(events: &[serde_json::Value]) -> crate::LlmResponse {
+        let mut decoder = ResponsesDecoder::default();
+        let mut builder = crate::LlmResponseBuilder::new();
+        for event in events {
+            for event in decoder.frame(&event.to_string()).unwrap() {
+                builder.apply(&event).unwrap();
+            }
+        }
+        builder.finish().unwrap()
+    }
+
+    #[test]
+    fn output_items_are_kept_whole_and_in_output_order() {
+        let search = serde_json::json!({"type": "openrouter:web_search", "id": "ws_1", "status": "completed"});
+        let answer = serde_json::json!({
+            "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "phase": "final_answer",
+            "content": [{"type": "output_text", "text": "Found it.", "annotations": []}],
+        });
+        let done = |index: usize, item: &serde_json::Value| serde_json::json!({"type": "response.output_item.done", "output_index": index, "item": item});
+
+        let response = decode(&[
+            serde_json::json!({"type": "response.output_text.delta", "output_index": 1, "delta": "Found it."}),
+            done(1, &answer),
+            done(0, &search),
+            serde_json::json!({"type": "response.completed", "response": {"output": []}}),
+        ]);
+
+        assert_eq!(response.text(), "Found it.");
+        assert_eq!(response.output_items, [search, answer]);
+    }
+
+    #[test]
+    fn output_items_come_from_the_final_response_when_none_were_streamed() {
+        let answer = serde_json::json!({
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hi."}],
+        });
+
+        let response = decode(&[
+            serde_json::json!({"type": "response.output_text.delta", "delta": "Hi."}),
+            serde_json::json!({"type": "response.completed", "response": {"output": [answer]}}),
+        ]);
+
+        assert_eq!(response.output_items, [answer]);
     }
 
     #[tokio::test]

@@ -21,6 +21,11 @@ pub enum LlmEvent {
         /// verbatim with the tool call in the next request.
         signature: Option<String>,
     },
+    /// The provider's complete output, in order, for APIs that take it back
+    /// as input. Sent once, just before [`Done`](LlmEvent::Done).
+    OutputItems {
+        items: Vec<serde_json::Value>,
+    },
     /// Emitted as soon as a chunk carries token usage, before the stream
     /// completes. Useful for live cost/token display without waiting for
     /// [`Done`](LlmEvent::Done).

@@ -40,6 +40,10 @@ pub struct LlmResponse {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub reasoning_details: Vec<serde_json::Value>,
+    /// The raw output items of the turn, for APIs that take them back as
+    /// input. Empty for other APIs and in sessions saved before this existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_items: Vec<serde_json::Value>,
 }
 
 fn add<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -107,6 +111,7 @@ impl LlmResponse {
             model: None,
             reasoning: message.reasoning,
             reasoning_details: message.reasoning_details.unwrap_or_default(),
+            output_items: message.output_items.unwrap_or_default(),
         }
     }
 }
@@ -116,6 +121,7 @@ pub struct LlmResponseBuilder {
     text: String,
     reasoning: String,
     reasoning_details: Vec<serde_json::Value>,
+    output_items: Vec<serde_json::Value>,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     stop_reason: Option<StopReason>,
     usage: Option<Usage>,
@@ -169,6 +175,7 @@ impl LlmResponseBuilder {
                     call.signature = Some(signature.clone());
                 }
             }
+            LlmEvent::OutputItems { items } => self.output_items = items.clone(),
             LlmEvent::Usage { usage } => {
                 self.usage = Some(usage.clone());
             }
@@ -216,6 +223,7 @@ impl LlmResponseBuilder {
             model: self.model,
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             reasoning_details: self.reasoning_details,
+            output_items: self.output_items,
         })
     }
 }
@@ -230,6 +238,28 @@ mod tests {
             usage: None,
             model: None,
         }
+    }
+
+    #[test]
+    fn output_items_survive_saving_and_old_sessions_still_load() {
+        let mut builder = LlmResponseBuilder::new();
+        let items = vec![serde_json::json!({"type": "message", "id": "msg_1"})];
+        builder
+            .apply(&LlmEvent::OutputItems {
+                items: items.clone(),
+            })
+            .unwrap();
+        builder.apply(&done()).unwrap();
+        let response = builder.finish().unwrap();
+        assert_eq!(response.output_items, items);
+
+        let mut saved = serde_json::to_value(&response).unwrap();
+        let loaded: LlmResponse = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, response);
+
+        saved.as_object_mut().unwrap().remove("output_items");
+        let old: LlmResponse = serde_json::from_value(saved).unwrap();
+        assert!(old.output_items.is_empty());
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod chat;
 pub mod command;
 pub mod completion;
 pub mod custom_providers;
+pub mod effort;
 pub mod paths;
 pub mod permissions;
 pub mod permissions_store;
